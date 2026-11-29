@@ -542,11 +542,12 @@ std::vector<float> integrate_frames_em(
         }
     }
 
-    // Global EM iterations on strided grid
+    // Global EM iterations on strided grid (jointly updating mu, sigma_{k,c}^2, pi_c, and residual sky_off_{k,c})
     const double k2 = cfg.outlier_scale * cfg.outlier_scale;
     const double inv_k2 = 1.0 / k2;
     const double one_minus_inv_k2 = 1.0 - inv_k2;
 
+    double sky_off[3][64] = {};
     double final_max_rel_change = 0.0;
     int iters_run = 0;
     double frame_resp_acc_final[64] = {};
@@ -560,6 +561,7 @@ std::vector<float> integrate_frames_em(
             const double log_prior_ratio = std::log(pi_ch[ch] / (1.0 - pi_ch[ch])) - std::log(cfg.outlier_scale);
             const double sky_cap = ref_sky_med[ch] + 3.0 * init_sigma[ch];
 
+            double sum_r_d[64] = {};
             double sum_r_d2[64] = {};
             double sum_r_sky[64] = {};
             double sum_r_all[64] = {};
@@ -567,6 +569,7 @@ std::vector<float> integrate_frames_em(
 
             #pragma omp parallel
             {
+                double loc_r_d[64] = {};
                 double loc_r_d2[64] = {};
                 double loc_r_sky[64] = {};
                 double loc_r_all[64] = {};
@@ -589,7 +592,7 @@ std::vector<float> integrate_frames_em(
                     for (int k = 0; k < n_act; ++k) {
                         if (!samp_valid[base + k]) continue;
                         ++valid_cnt;
-                        const double val = static_cast<double>(samp_vals[ch][base + k]);
+                        const double val = static_cast<double>(samp_vals[ch][base + k]) - sky_off[ch][k];
                         const double v_in = std::max(1e-6, sigma2[ch][k] + v_sig);
                         const double d = val - mu;
                         double z = log_prior_ratio + 0.5 * (d * d / v_in) * one_minus_inv_k2;
@@ -607,14 +610,15 @@ std::vector<float> integrate_frames_em(
                     const double mu_new = num / den;
                     mu_samp[ch][p] = mu_new;
 
-                    // Accumulate M-step sufficient statistics for sigma_{k,c}^2 and pi_c
+                    // Accumulate M-step sufficient statistics for sky_off_{k,c}, sigma_{k,c}^2, and pi_c
                     for (int k = 0; k < n_act; ++k) {
                         if (!samp_valid[base + k]) continue;
                         const double r = r_buf[k];
-                        const double d_new = static_cast<double>(samp_vals[ch][base + k]) - mu_new;
+                        const double d_new = (static_cast<double>(samp_vals[ch][base + k]) - sky_off[ch][k]) - mu_new;
                         loc_r_all[k] += r;
                         loc_n_all[k] += 1.0;
                         if (is_sky_pix) {
+                            loc_r_d[k] += r * d_new;
                             loc_r_d2[k] += r * d_new * d_new;
                             loc_r_sky[k] += r;
                         }
@@ -624,6 +628,7 @@ std::vector<float> integrate_frames_em(
                 #pragma omp critical
                 {
                     for (int k = 0; k < n_act; ++k) {
+                        sum_r_d[k] += loc_r_d[k];
                         sum_r_d2[k] += loc_r_d2[k];
                         sum_r_sky[k] += loc_r_sky[k];
                         sum_r_all[k] += loc_r_all[k];
@@ -632,11 +637,27 @@ std::vector<float> integrate_frames_em(
                 }
             }
 
+            // M-step for zero-mean-anchored per-frame residual sky offset sky_off_{k,c}
+            double delta_b[64] = {};
+            double mean_db = 0.0;
+            for (int k = 0; k < n_act; ++k) {
+                delta_b[k] = (sum_r_sky[k] > 10.0) ? (sum_r_d[k] / sum_r_sky[k]) : 0.0;
+                mean_db += delta_b[k];
+            }
+            mean_db /= static_cast<double>(n_act);
+            for (int k = 0; k < n_act; ++k) {
+                sky_off[ch][k] += (delta_b[k] - mean_db);
+            }
+
             // M-step for per-frame variance sigma_{k,c}^2 with prior & Kish-safe clamp
             double raw_var[64];
             double sorted_var[64];
             for (int k = 0; k < n_act; ++k) {
-                raw_var[k] = (sum_r_sky[k] > 10.0) ? (sum_r_d2[k] / sum_r_sky[k]) : sigma2[ch][k];
+                const double db_k = delta_b[k] - mean_db;
+                const double var_k = (sum_r_sky[k] > 10.0)
+                    ? std::max(1.0, (sum_r_d2[k] / sum_r_sky[k]) - db_k * db_k)
+                    : sigma2[ch][k];
+                raw_var[k] = var_k;
                 sorted_var[k] = raw_var[k];
             }
             const double med_var = std::max(1.0, median_insertion_small(sorted_var, n_act));
@@ -782,9 +803,9 @@ std::vector<float> integrate_frames_em(
 
                     const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
                     const auto& sp = sky_planes[f];
-                    vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny);
-                    vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny);
-                    vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny);
+                    vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny) - sky_off[0][k];
+                    vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny) - sky_off[1][k];
+                    vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny) - sky_off[2][k];
                     var_r[m] = sigma2[0][k];
                     var_g[m] = sigma2[1][k];
                     var_b[m] = sigma2[2][k];
