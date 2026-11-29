@@ -1,5 +1,6 @@
 #include "calibration.hpp"
 #include "demosaic.hpp"
+#include "em_registration.hpp"
 #include "flat_field.hpp"
 #include "integrator.hpp"
 #include "io_export.hpp"
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <omp.h>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,6 +34,9 @@ struct CliArgs {
     std::string out_preview_tif;
     std::string stack_mode = "winsorized";
     std::string em_log;
+    std::string reg_mode = "stars";
+    std::string em_reg_log;
+    double sim_add_noise = 0.0;
     std::string flat_mode = "none";
     std::string flat_chroma = "coupled";
     std::string save_flat;
@@ -57,6 +62,9 @@ void print_usage(std::ostream& os) {
        << "Registration, stacking & flat-field options:\n"
        << "  --ref-frame <filename>       Pin a specific light frame as reference grid\n"
        << "                               (default: automatically select sharpest frame)\n"
+       << "  --reg-mode <mode>            Registration mode: stars (default), em-image\n"
+       << "  --em-reg-log <file.json>     Write detailed EM registration stats JSON\n"
+       << "  --sim-add-noise <ADU>        Inject deterministic Gaussian noise (low-SNR benchmark)\n"
        << "  --stack-mode <mode>          Temporal stacking mode: winsorized (default), em\n"
        << "  --em-log <file.json>         Write detailed EM hyperparameters & stats JSON\n"
        << "  --flat-mode <mode>           Synthetic sensor-space flat-field mode:\n"
@@ -100,6 +108,9 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (key == "--out-fits") args.out_fits = next_val();
         else if (key == "--out-tif") args.out_tif = next_val();
         else if (key == "--out-preview-tif") args.out_preview_tif = next_val();
+        else if (key == "--reg-mode") args.reg_mode = next_val();
+        else if (key == "--em-reg-log") args.em_reg_log = next_val();
+        else if (key == "--sim-add-noise") args.sim_add_noise = std::stod(next_val());
         else if (key == "--stack-mode") args.stack_mode = next_val();
         else if (key == "--em-log") args.em_log = next_val();
         else if (key == "--flat-mode") args.flat_mode = next_val();
@@ -175,6 +186,12 @@ int main(int argc, char** argv) {
             rgb_frames[i].resize(astro::ACTIVE_PIXELS * 3);
             astro::demosaic_mhc_rggb(cfa_cal.data(), astro::ACTIVE_H, astro::ACTIVE_W, rgb_frames[i].data());
 
+            if (args.sim_add_noise > 0.0) {
+                std::mt19937 rng(12345u + static_cast<uint32_t>(i) * 9973u);
+                std::normal_distribution<float> dist(0.0f, static_cast<float>(args.sim_add_noise));
+                for (float& v : rgb_frames[i]) v += dist(rng);
+            }
+
             std::vector<float> lum;
             astro::compute_luminance_from_rgb(rgb_frames[i].data(), astro::ACTIVE_H, astro::ACTIVE_W, lum);
             qualities[i] = astro::analyze_frame_stars(
@@ -207,7 +224,23 @@ int main(int argc, char** argv) {
         } else {
             ref_idx = astro::select_sharpest_reference_frame(qualities);
         }
-        std::vector<astro::FrameTransform> transforms = astro::register_all_frames(qualities, ref_idx);
+        const astro::RegMode reg_mode_enum = astro::parse_reg_mode(args.reg_mode);
+        astro::EmRegStats em_reg_stats{};
+        std::vector<astro::FrameTransform> transforms;
+        if (reg_mode_enum == astro::RegMode::EmImage) {
+            std::vector<std::string> fnames(n_lights);
+            std::vector<int> vrows(n_lights);
+            for (int i = 0; i < n_lights; ++i) {
+                fnames[i] = qualities[i].filename;
+                vrows[i] = qualities[i].valid_rows;
+            }
+            astro::EmRegConfig reg_cfg{};
+            transforms = astro::register_all_frames_em_image(
+                rgb_frames, fnames, vrows, ref_idx, reg_cfg, &em_reg_stats
+            );
+        } else {
+            transforms = astro::register_all_frames(qualities, ref_idx);
+        }
         const auto t4 = std::chrono::steady_clock::now();
 
         // 3b. Optional synthetic / empirical flat-field estimation & application in sensor coordinates
@@ -247,6 +280,40 @@ int main(int argc, char** argv) {
         }
         if (!args.out_transforms.empty()) {
             astro::write_transforms_json(args.out_transforms, qualities[ref_idx].filename, transforms);
+        }
+        if (!args.em_reg_log.empty() && em_reg_stats.active) {
+            std::ofstream ofs(args.em_reg_log);
+            if (!ofs) {
+                throw std::runtime_error("Cannot open --em-reg-log for writing: " + args.em_reg_log);
+            }
+            ofs << std::fixed << std::setprecision(6)
+                << "{\n"
+                << "  \"reg_mode\": \"" << args.reg_mode << "\",\n"
+                << "  \"reference_filename\": \"" << em_reg_stats.reference_filename << "\",\n"
+                << "  \"sim_add_noise\": " << args.sim_add_noise << ",\n"
+                << "  \"coarse_time_s\": " << em_reg_stats.coarse_time_s << ",\n"
+                << "  \"fine_time_s\": " << em_reg_stats.fine_time_s << ",\n"
+                << "  \"frames\": [\n";
+            for (size_t k = 0; k < em_reg_stats.frames.size(); ++k) {
+                const auto& fs = em_reg_stats.frames[k];
+                ofs << "    {\"filename\": \"" << fs.filename << "\", "
+                    << "\"coarse_dx\": " << fs.coarse_dx << ", "
+                    << "\"coarse_dy\": " << fs.coarse_dy << ", "
+                    << "\"coarse_dtheta_deg\": " << fs.coarse_dtheta_deg << ", "
+                    << "\"fine_dx\": " << fs.fine_dx << ", "
+                    << "\"fine_dy\": " << fs.fine_dy << ", "
+                    << "\"fine_dtheta_deg\": " << fs.fine_dtheta_deg << ", "
+                    << "\"fine_scale\": " << fs.fine_scale << ", "
+                    << "\"flux_scale\": " << fs.flux_scale << ", "
+                    << "\"sky_sigma_lum\": " << fs.sky_sigma_lum << ", "
+                    << "\"post_sigma_dx_px\": " << fs.post_sigma_dx_px << ", "
+                    << "\"post_sigma_dy_px\": " << fs.post_sigma_dy_px << ", "
+                    << "\"coarse_peak_ncc\": " << fs.coarse_peak_ncc << ", "
+                    << "\"coarse_post_entropy\": " << fs.coarse_post_entropy << ", "
+                    << "\"weight\": " << fs.weight << "}"
+                    << (k + 1 < em_reg_stats.frames.size() ? "," : "") << "\n";
+            }
+            ofs << "  ]\n}\n";
         }
         if (!args.em_log.empty() && em_stats.active) {
             std::ofstream ofs(args.em_log);

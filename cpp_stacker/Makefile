@@ -20,6 +20,7 @@ SRCS := \
 	src/demosaic.cpp \
 	src/star_detector.cpp \
 	src/registration.cpp \
+	src/em_registration.cpp \
 	src/flat_field.cpp \
 	src/integrator.cpp \
 	src/io_export.cpp \
