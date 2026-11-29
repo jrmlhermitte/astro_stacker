@@ -400,7 +400,7 @@ inline double em_pixel_combine(
             const double r = 1.0 / (1.0 + std::exp(z));
             resp[i] = r;
 
-            const double prec = frame_w[i] * (r + (1.0 - r) * inv_k2) * (frame_var[i] / v_in);
+            const double prec = frame_w[i] * (r + (1.0 - r) * inv_k2);
             num += prec * vals[i];
             den += prec;
         }
