@@ -1,0 +1,396 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.68in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\graphicspath{{paper/figures_em/}{figures_em/}}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{microtype}
+\usepackage{stfloats}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\setlength{\emergencystretch}{1.5em}
+\raggedbottom
+\definecolor{navy}{RGB}{20,54,115}
+\definecolor{crimson}{RGB}{175,35,45}
+\definecolor{tealaccent}{RGB}{15,118,110}
+\definecolor{amberaccent}{RGB}{180,95,6}
+\definecolor{slatebg}{RGB}{244,247,252}
+
+\DeclareRobustCommand{\code}[1]{\texttt{#1}}
+
+\title{\vspace{-1.2em}\textbf{\Large Star-Based Registration vs.\ Full-Image Expectation-Maximization for Multi-Frame Stacking: High-SNR Equivalence, Photon-Starved Recovery, and Practical Trade-Offs}\vspace{-0.4em}}
+
+\author{
+  \normalsize\textbf{Julien Lhermitte}\\[0.2em]
+  \small C++20/OpenMP Stacking Engine (\code{cpp\_stacker/}, branch \code{em-stacking-experiment})\\
+  \footnotesize Locked Photometric \& Astrometric Referee: \code{scripts/evaluate.py} (Gates 0--5)
+  \vspace{-0.8em}
+}
+\date{November 2026}
+
+\begin{document}
+
+\twocolumn[%
+  \begin{@twocolumnfalse}%
+    \maketitle
+    \begin{abstract}
+      \noindent Conventional astrophotography stacking software relies on a two-stage paradigm: \emph{feature-based star registration} (detecting high-SNR point sources and matching star triangles via RANSAC) followed by \emph{temporal Winsorized sigma clipping}. While fast and astrometrically precise on star-rich deep-sky exposures, this pipeline hard-codes the assumption that every individual frame contains numerous detectable point sources, limiting its generality to faint narrowband imaging, handheld smartphone bursts, daytime scenes, and photon-starved microscopy. In this work, we implement and systematically benchmark an alternative \textbf{Expectation-Maximization (EM)} architecture at both stages of our C++20/OpenMP engine (\code{cpp\_stacker/}): (i)~per-pixel temporal Gaussian-mixture EM stacking (\code{--stack-mode em}) and (ii)~star-free, cryo-EM-style full-image joint alignment and consensus estimation (\code{--reg-mode em-image}) using leave-one-out 2D-FFT Soft-EM followed by full-resolution Huber-IRLS Gauss--Newton refinement.
+
+      \smallskip
+      \noindent Evaluated apples-to-apples against our locked 9-gate anti-cheat referee (\code{scripts/evaluate.py}) on real Canon EOS 1100D raw datasets---the Ring Nebula (M57, 19 frames) and the untouched Andromeda Galaxy holdout (M31, 21 frames)---both paradigms converge to nearly identical high-SNR reconstructions: full-image EM registration agrees with star-triangle registration to \textbf{$0.365\text{\,px}$} median 2D shift on M57 (scoring \textbf{$110.03$} vs.\ $109.53$ for Winsorized+Stars) and \textbf{$0.106\text{\,px}$} on M31 ($114.22$ vs.\ $114.88$, all 9 anti-cheat gates passed). However, under controlled noise-injection stress tests on M57 ($+800$ to $+1500\text{\,ADU}$, $32\times$--$60\times$ noise), star-based registration collapses ($9/18 \to 0/18$ frames locked, $11.5\text{--}19.4\text{\,px}$ error) while full-image EM maintains $18/18 \to 16/18$ locks ($1.02\text{--}1.53\text{\,px}$ error) even with \textbf{zero detectable stars}. In a synthetic photon-starved benchmark ($N=200$ frames, random $\pm 16\text{\,px}$ drift, peak pixel $\text{SNR}=0.22$), both star-based registration ($r=0.317$, $12.6\text{\,px}$ error) and pairwise FFT cross-correlation ($r=0.230$, $18.0\text{\,px}$ error) fail completely, whereas reference-free Soft-EM with coarse-to-fine Fourier annealing crystallizes M57's ring, central cavity, and companion star directly out of pure static (\textbf{$r=0.954$--$0.965$}). We conclude with a candid engineering analysis of why star-based registration remains preferable in star-rich deep-sky sessions ($250\times$ faster, $360^\circ$ rotation/flip invariant, sharper corners, immune to sensor-fixed patterns), and outline a hybrid architecture applicable to smartphone low-light bursts, daytime/planetary stacking, and photon-limited scientific imaging.
+    \end{abstract}
+    \vspace{0.8em}
+  \end{@twocolumnfalse}%
+]
+
+% ============================================================================
+\section{Introduction}
+% ============================================================================
+Modern deep-sky astrophotography stacking pipelines---including \code{DeepSkyStacker}, \code{Siril}, \code{PixInsight}, and our own C++20/OpenMP baseline engine (\code{cpp\_stacker/})---follow a well-established two-stage recipe:
+\begin{enumerate}
+  \item \textbf{Feature-Based Star Registration}: detect bright, isolated point sources (typically $>5\sigma$ above local sky RMS), extract sub-pixel centroids, match geometric star triangles (Valdes hashing + RANSAC), and fit a global similarity or affine warp $\bm{T}_k$ for each exposure $k$.
+  \item \textbf{Temporal Robust Stacking}: resample all $N$ calibrated exposures onto the reference grid (e.g., via partition-of-unity Lanczos-3 interpolation) and combine pixel values along the time axis using Winsorized sigma clipping to reject warm pixels, cosmic rays, and satellite trails.
+\end{enumerate}
+
+This paradigm is extraordinarily effective when every exposure contains dozens of bright, compact stars. However, it suffers from a fundamental \textbf{generalization bottleneck}: the alignment stage relies entirely on sparse, high-SNR point detections in \emph{individual} frames. Whenever an imaging modality violates this assumption---short-exposure narrowband astrophotography, planetary/lunar/solar surfaces, handheld smartphone night-mode bursts, daytime low-contrast scenes, or photon-starved fluorescence microscopy and cryo-electron microscopy (cryo-EM)---star detectors either find too few features or fail outright.
+
+By contrast, \textbf{Expectation-Maximization (EM)} frames both temporal outlier rejection and spatial image registration as latent-variable maximum-likelihood inference over the \emph{entire} pixel field. Because full-image EM pools likelihood across millions of pixels simultaneously and marginalizes over alignment uncertainty, it requires zero feature detectors and naturally generalizes across both stellar and non-stellar, high-SNR and photon-starved regimes.
+
+In this paper, we compare both paradigms head-to-head inside the same C++20 codebase (\code{cpp\_stacker/}) under identical raw calibration, demosaicing, and locked anti-cheat evaluation (\code{scripts/evaluate.py}):
+\begin{itemize}
+  \item \textbf{Section~\ref{sec:methods}} formulates both pipelines mathematically: Star-Based Registration + Winsorized Clipping, Temporal Pixel-Space EM (\code{--stack-mode em}), and Star-Free Full-Image EM Registration (\code{--reg-mode em-image}).
+  \item \textbf{Section~\ref{sec:highsnr}} compares both methods on real DSLR datasets of the Ring Nebula (M57) and Andromeda Galaxy (M31), showing that they achieve nearly identical photometric and structural quality when bright stars are abundant.
+  \item \textbf{Section~\ref{sec:lowsnr}} demonstrates where EM decisively wins: real M57 noise-injection stress tests ($32\times$--$60\times$ noise) and a synthetic $N=200$ photon-starved benchmark ($\text{SNR}=0.15\text{--}2.0$) where star registration and pairwise FFT collapse while Soft-EM crystallizes the target from pure static.
+  \item \textbf{Section~\ref{sec:discussion}} weighs the practical trade-offs (runtime, large rotations/flips, sensor-fixed artifacts, corner sharpness, and cold-pixel outlier floors) and discusses broader real-world regimes such as smartphone photography, daytime burst stacking, and scientific imaging.
+\end{itemize}
+
+% ============================================================================
+\section{Mathematical Formulation}
+\label{sec:methods}
+% ============================================================================
+
+Let $\{I_k\}_{k=1}^{N}$ denote $N$ dark-calibrated, Malvar--He--Cutler (MHC) demosaiced linear RGB exposures of active sensor size $2856 \times 4290 \times 3$. Both pipelines share identical raw unpacking, master-dark subtraction, MHC demosaicing, Lanczos-3 resampling, and differential planar sky matching.
+
+\subsection{Baseline: Star-Triangle Registration \& Winsorized Stacking}
+In the default mode (\code{--reg-mode stars --stack-mode winsorized}), each frame $k$ is scanned for $>5\sigma$ point sources. Chiral triangle invariants match stars to the sharpest reference frame $r$, and RANSAC fits a 4-DOF similarity transform centered at $(c_x, c_y)$:
+\begin{equation}
+  \begin{bmatrix} f_x - c_x \\ f_y - c_y \end{bmatrix}
+  = \begin{bmatrix} a_k & -b_k \\ b_k & a_k \end{bmatrix}
+    \begin{bmatrix} r_x \\ r_y \end{bmatrix}
+  + \begin{bmatrix} t_{x,k} \\ t_{y,k} \end{bmatrix},
+  \label{eq:sim}
+\end{equation}
+where $s_k = \sqrt{a_k^2 + b_k^2}$ is scale and $\Delta\theta_k = \operatorname{atan2}(b_k, a_k)$ is rotation. Frame weights combine photometric transparency $F_k$, sky RMS $\sigma_{\text{bg},k}$, effective FWHM, and eccentricity:
+\begin{equation}
+  w_k^{\text{psf}} \propto \frac{F_k^2}{\sigma_{\text{bg},k}^2 \, \text{FWHM}_{\text{eff},k}^3 \left(1 + 0.5\,e_k^2\right)},
+  \label{eq:psf_weight}
+\end{equation}
+clamped to $[0.35, 1.85]$ (mean $1.0$) to preserve high Kish effective sample size $N_{\text{eff}} = (\sum w_k)^2 / \sum w_k^2 \ge 0.65 N_{\min}$ (Gate~3a). After Lanczos-3 resampling and sky-plane subtraction, each pixel $(x,y,c)$ is combined by iterative Winsorized sigma clipping at $\kappa = 2.8$, hard-clamping temporal values to $[\mu - \kappa\sigma, \mu + \kappa\sigma]$ with an amplitude-proportional seeing floor $\sigma = \sqrt{\sigma_{\text{emp}}^2 + (0.22\max(0, \mu - \text{sky}_c))^2}$.
+
+\subsection{Temporal Pixel-Space EM Stacking (\code{--stack-mode em})}
+Replacing Winsorized clipping with temporal EM models the $N$ aligned brightness values at each fixed pixel $(x,y,c)$ as a 1D two-component Gaussian mixture sharing true mean $\mu(x)$:
+\begin{equation}
+  p(I_k \mid \mu) = (1-\pi_c)\,\mathcal{N}\!\left(I_k \mid \mu, v_{\text{in},k}\right)
+                  + \pi_c\,\mathcal{N}\!\left(I_k \mid \mu, K^2 v_{\text{in},k}\right),
+  \label{eq:temporal_gmm}
+\end{equation}
+where $v_{\text{in},k}(x) = \sigma_{k,c}^2 + (0.22\max(0,\mu(x)-\text{sky}_c))^2$ and $K > 1$ is the outlier scale ratio. Initializing $\mu^{(0)}$ at the temporal median prevents hot-pixel lock-in.
+
+\textbf{Stage 1 (Global M-step on strided ROI):} Across $\sim 7.1\times 10^5$ strided pixels, EM alternates 8 global iterations updating soft inlier responsibilities $r_k(x)$, per-frame/per-channel sky variances $\sigma_{k,c}^2$ (shrunk toward the ensemble median to protect $N_{\text{eff}}$), outlier prior $\pi_c$, and zero-mean-anchored residual per-frame sky offsets $\Delta b_{k,c}$:
+\begin{align}
+  r_k(x) &= \left[1 + \exp\!\left(\ln\frac{\pi_c}{1-\pi_c} - \ln K + \frac{(I_k - \mu)^2}{2 v_{\text{in},k}}\!\left(1 - \frac{1}{K^2}\right)\right)\right]^{-1}, \label{eq:estep_pix}\\
+  \mu^{\text{new}}(x) &= \frac{\sum_k w_{k,c}\!\left(r_k + \frac{1-r_k}{K^2}\right) I_k(x)}{\sum_k w_{k,c}\!\left(r_k + \frac{1-r_k}{K^2}\right)}, \label{eq:mstep_mu}
+\end{align}
+where $w_{k,c} \propto w_k^{\text{psf}} (\bar{\sigma}_c^2 / \sigma_{k,c}^2)^{\beta}$ ($\beta=0.25$, $K=2.8$ from a 10-iteration M57 hill-climb audited by adversarial Critic subagents). \textbf{Stage 2} sweeps all $12.25\text{\,M}$ pixels with 5 local E/M iterations.
+
+Notice a key theoretical link: on the $\sim 99.5\%$ of pixels without temporal outliers ($|I_k - \mu| < 2.5\sigma$), $r_k \approx 1$ in~\eqref{eq:estep_pix} and no clamping occurs in Winsorized clipping, so \textbf{both methods collapse to the exact same weighted Gaussian MLE}.
+
+\subsection{Star-Free Full-Image EM Registration (\code{--reg-mode em-image})}
+To eliminate star detection entirely, we treat each frame's transform $\bm{T}_k$ as a latent variable under the generative image model:
+\begin{equation}
+  I_k(\bm{x}) \sim \mathcal{N}\!\left(\mu\!\left(\bm{T}_k^{-1}(\bm{x})\right),\, \sigma_k^2\right),
+  \label{eq:gen_img}
+\end{equation}
+where $\mu$ is the latent clean sky image. To prevent fixed-pattern sensor artifacts (vignetting bowls and hot pixels) from locking at $\Delta\bm{x}=\bm{0}$, the E-step operates on a background-subtracted, $3\times 3$ median-despiked luminance proxy $\tilde{I}_k$ while leaving the linear RGB frames untouched for stacking.
+
+\textbf{Phase A (Coarse $4\times$-Binned 2D-FFT Leave-One-Out Soft-EM):} Each $\tilde{I}_k$ is $4\times 4$ binned into a $1024\times 1024$ cosine-tapered canvas. On iteration $t$, frame $k$ is scored against the \emph{leave-one-out} consensus $\mu_{-k}^{(t-1)}$ (preventing self-noise correlation) across candidate rotations $\Delta\theta \in [-0.6^\circ, +0.6^\circ]$ and all translations $\bm{s}=(\Delta x, \Delta y)$ simultaneously via 2D FFT cross-correlation $C_k(\bm{s}) = \mathcal{F}^{-1}\!\left\{\overline{\mathcal{F}(\mu_{-k})}\,\mathcal{F}(\tilde{I}_k^{\Delta\theta})\right\}$. The exact Gaussian shift posterior is:
+\begin{equation}
+  q_k(\bm{s}) = \frac{\exp\!\left(\big[C_k(\bm{s}) - C_k^{\max}\big]/\sigma_{\text{coarse},k}^2\right)}{\sum_{\bm{s}'} \exp\!\left(\big[C_k(\bm{s}') - C_k^{\max}\big]/\sigma_{\text{coarse},k}^2\right)},
+  \label{eq:soft_q}
+\end{equation}
+with posterior entropy $H_k = -\sum_{\bm{s}} q_k(\bm{s})\ln q_k(\bm{s})$. In the Soft-EM M-step, each frame contributes its posterior-averaged shift to the next consensus:
+\begin{equation}
+  \mu^{(t)} = \frac{1}{N}\sum_{k=1}^{N} \sum_{\bm{s}} q_k(\bm{s})\,\tilde{I}_k^{\Delta\theta_k}(\bm{x}+\bm{s})
+  = \frac{1}{N}\sum_{k=1}^{N} \mathcal{F}^{-1}\!\left\{\mathcal{F}(\tilde{I}_k^{\Delta\theta_k})\,\overline{\mathcal{F}(q_k)}\right\}.
+  \label{eq:fft_mstep}
+\end{equation}
+
+\textbf{Phase B (Full-Resolution Huber-IRLS Gauss--Newton EM):} Starting from Phase~A's coarse $(\Delta x, \Delta y, \Delta\theta)$, we run 5 full-resolution leave-one-out iterations optimizing $\bm{p}_k = (a_k, b_k, t_{x,k}, t_{y,k})$ in~\eqref{eq:sim} via Huber-weighted Gauss--Newton:
+\begin{equation}
+  \bm{H}_k\,\Delta\bm{p}_k = -\sum_{\bm{x}} w_H(\bm{x})\,\bm{J}_k(\bm{x})^\top\!\left[\tilde{I}_k(\bm{T}_k(\bm{x})) - \mu_{-k}(\bm{x})\right],
+  \label{eq:gn}
+\end{equation}
+where $\bm{H}_k = \sum_{\bm{x}} w_H \bm{J}_k^\top \bm{J}_k$. Crucially, spatial gradients $\nabla\mu$ in $\bm{J}_k$ are computed from a separable 5-tap Gaussian-smoothed consensus $[1,4,6,4,1]/16$ to eliminate errors-in-variables Hessian attenuation from quiet-sky pixel noise; reference-frame gauge drift is removed at every iteration by subtracting $\Delta\bm{p}_r$. Inverting the Fisher matrix yields the Laplace posterior alignment uncertainty $\bm{\Sigma}_{\bm{p},k} = \sigma_k^2 \bm{H}_k^{-1}$. Frame weights use a star-free optical sharpness/SNR proxy $w_k \propto F_k^2 \|\nabla\tilde{I}_k\|_2^2 / (\sigma_k^2 \|\tilde{I}_k\|_2^2)$.
+
+\textbf{Ultra-Low-SNR Frequency Annealing:} In photon-starved data ($\text{SNR} \ll 1$), correlating unregularized high spatial frequencies causes frames to align with random Nyquist noise peaks (the cryo-EM ``Einstein from noise'' artifact). Following RELION's Fourier-shell regularization, we apply a coarse-to-fine Gaussian low-pass filter $G_{\sigma_{\text{lp}}}(\bm{\omega})$ \emph{only inside the E-step cross-correlation} ($\sigma_{\text{lp}}: 4.0 \to 2.8 \to 2.0\text{\,px}$), while keeping the M-step~\eqref{eq:fft_mstep} completely unfiltered.
+
+% ============================================================================
+\section{High-SNR Comparison: M57 and M31}
+\label{sec:highsnr}
+% ============================================================================
+
+We evaluate all three pipeline configurations on our two real Canon EOS 1100D datasets using the immutable 9-gate referee (\code{scripts/evaluate.py}): the Ring Nebula (\code{ring\_set}, M57, 19 clean lights, 18 darks) and the untouched Andromeda Galaxy holdout (\code{andromeda\_set}, M31, 21 clean lights, 18 darks).
+
+\begin{table*}[t]
+  \centering
+  \caption{Head-to-head benchmark on real deep-sky DSLR datasets (\code{scripts/evaluate.py}, all 9 anti-cheat gates passed for every row). In star-rich high-SNR fields, Star-Based Registration + Winsorized, Star-Based + EM Stack, and Star-Free Full-Image EM Registration + EM Stack produce closely comparable photometric and structural fidelity.}
+  \label{tab:highsnr}
+  \footnotesize
+  \begin{tabular}{@{}llcccccccc@{}}
+    \toprule
+    Dataset & Pipeline Mode & Score & $\text{RMS}_{\text{bg}}$ & Med.\ FWHM & Corner FWHM & Stars & Ext.\ Flux & Kish $N_{\text{eff}}$ & Reg / Total (s) \\
+    \midrule
+    M57 (19 fr) & Star-Reg + Winsorized (def.) & $109.527$ & $0.1095$ & $10.92\text{\,px}$ & $15.15\text{\,px}$ & $351$ & $0.9942$ & $18.09$ & $0.05$ / $8.08$ \\
+    M57 (19 fr) & Star-Reg + EM Stack          & $109.546$ & $0.1092$ & $\mathbf{10.88\text{\,px}}$ & $15.15\text{\,px}$ & $347$ & $0.9945$ & $18.09$ & $0.03$ / $11.61$ \\
+    M57 (19 fr) & \textbf{EM-Reg + EM Stack}   & $\mathbf{110.030}$ & $\mathbf{0.1072}$ & $10.97\text{\,px}$ & $15.15\text{\,px}$ & $\mathbf{353}$ & $\mathbf{0.9946}$ & $18.23$ & $10.81$ / $23.04$ \\
+    \midrule
+    M31 (21 fr) & Star-Reg + Winsorized (def.) & $114.880$ & $0.0967$ & $\mathbf{8.20\text{\,px}}$ & $\mathbf{12.59\text{\,px}}$ & $264$ & $\mathbf{0.9958}$ & $20.42$ & $0.05$ / $8.83$ \\
+    M31 (21 fr) & Star-Reg + EM Stack          & $\mathbf{114.960}$ & $0.0961$ & $8.21\text{\,px}$ & $12.72\text{\,px}$ & $\mathbf{266}$ & $0.9957$ & $20.40$ & $0.04$ / $13.34$ \\
+    M31 (21 fr) & \textbf{EM-Reg + EM Stack}   & $114.224$ & $\mathbf{0.0951}$ & $8.27\text{\,px}$ & $13.19\text{\,px}$ & $265$ & $0.9957$ & $20.79$ & $11.32$ / $24.05$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{m57_highsnr_comparison.png}\\[0.5em]
+  \includegraphics[width=\textwidth]{m31_highsnr_comparison.png}
+  \caption{High-SNR visual comparison under identical Lupton et al.\ (2004) asinh RGB stretches. \textbf{Top:} M57 Ring Nebula ($240\times 240\text{\,px}$ crop): Star-Based + Winsorized ($109.53$) vs.\ Star-Free Full-Image EM Registration + EM Stack ($110.03$). \textbf{Bottom:} M31 Andromeda Galaxy holdout ($6\times 6$-binned full field): Star-Based + Winsorized ($114.88$) vs.\ Full-Image EM ($114.22$). Both methods produce visually indistinguishable nebular and galactic structure when bright stars are abundant.}
+  \label{fig:highsnr_plates}
+\end{figure*}
+
+Table~\ref{tab:highsnr} and Figure~\ref{fig:highsnr_plates} confirm our central high-SNR finding: \textbf{when bright stars are plentiful, star-free full-image EM registration and star-triangle registration converge to nearly identical solutions}:
+\begin{itemize}
+  \item \textbf{Astrometric agreement:} Across all 18 non-reference M57 exposures, full-image EM agrees with star-triangle registration to a median 2D shift difference of \textbf{$0.365\text{\,px}$} (max $0.574\text{\,px}$) and rotation agreement of \textbf{$0.0033^\circ$}. On the 20 non-reference M31 exposures, agreement is even tighter: \textbf{$0.106\text{\,px}$} median shift error (max $0.504\text{\,px}$) and \textbf{$0.0018^\circ$} rotation error.
+  \item \textbf{Score parity and subtle trade-offs:} On M57, \code{EM-Reg + EM Stack} achieves the highest overall score ($110.030$, $+0.503$ over default) via lower background RMS ($0.1072$ vs.\ $0.1095$), $353$ detected stars, and $0.9946$ extended-flux preservation. On M31, \code{Star-Reg + EM Stack} leads ($114.960$), while \code{EM-Reg + EM Stack} achieves the lowest background RMS ($0.0951$) but softens corner FWHM slightly ($13.19\text{\,px}$ vs.\ $12.59\text{\,px}$) because M31's luminous central bulge dominates the global image gradient in~\eqref{eq:gn}, giving the corners slightly less rotational leverage than uniform star triangles.
+  \item \textbf{Anti-cheat integrity:} Every run passes all 9 gates (\code{cheating\_detected: false}), including spatial noise correlation ($\rho_{1\text{px}} \approx 0.325\text{--}0.341$, zero blurring), dark clipping ($<3\times 10^{-6}$), photometric linearity ($r \ge 0.99958$), and zero residual warm-pixel impulses.
+\end{itemize}
+
+% ============================================================================
+\section{Where EM Wins: Low-Light Stress Tests \& Photon-Starved Simulations}
+\label{sec:lowsnr}
+% ============================================================================
+
+To expose the regime where feature-based registration fails and full-image EM generalizes, we perform two controlled low-SNR experiments.
+
+\subsection{Real M57 Noise-Injection Stress Test ($1\times$ to $60\times$ Noise)}
+We inject deterministic i.i.d.\ Gaussian noise ($\sigma_{\text{add}} \in \{0, 300, 800, 1500\}\text{\,ADU}$, compared to M57's native $\sim 25\text{\,ADU}$ sky RMS) into all 19 calibrated M57 exposures and measure 2D shift recovery error against the native ground-truth transforms.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=\columnwidth,
+      height=4.8cm,
+      xlabel={Injected Gaussian Noise $\sigma_{\text{add}}$ (ADU)},
+      ylabel={Median 2D Shift Error (px)},
+      xmin=-50, xmax=1580,
+      ymin=0, ymax=22,
+      xtick={0,300,800,1500},
+      grid=both,
+      grid style={gray!20},
+      legend pos=north west,
+      legend style={font=\scriptsize, fill=white, fill opacity=0.9},
+      tick label style={font=\scriptsize},
+      label style={font=\footnotesize},
+    ]
+      \addplot[crimson, thick, mark=square*, mark size=2.2pt] coordinates {
+        (0, 0.000) (300, 0.113) (800, 11.498) (1500, 19.421)
+      };
+      \addlegendentry{Star-Based Reg (\code{--reg-mode stars})}
+
+      \addplot[tealaccent, thick, mark=*, mark size=2.2pt] coordinates {
+        (0, 0.365) (300, 0.311) (800, 1.025) (1500, 1.528)
+      };
+      \addlegendentry{Full-Image EM Reg (\code{--reg-mode em-image})}
+
+      \node[font=\tiny, crimson, anchor=south east] at (axis cs:800,12.2) {3 stars (9/18)};
+      \node[font=\tiny, crimson, anchor=north east] at (axis cs:1500,18.6) {0 stars (0/18)};
+      \node[font=\tiny, tealaccent, anchor=south] at (axis cs:800,1.9) {18/18 locked};
+      \node[font=\tiny, tealaccent, anchor=south east] at (axis cs:1500,2.3) {16/18 locked};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Real M57 noise-injection breakdown curve. At $+800\text{\,ADU}$ ($\sim 32\times$ noise, only 3 detectable stars), star-based registration loses half the frames ($11.5\text{\,px}$ median error) and collapses totally at $+1500\text{\,ADU}$ ($0$ stars, $19.4\text{\,px}$ error). Full-image EM stays locked at $1.02\text{--}1.53\text{\,px}$.}
+  \label{fig:m57_noise_curve}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{m57_lowsnr800_comparison.png}\\[0.5em]
+  \includegraphics[width=\textwidth]{m57_lowsnr1500_comparison.png}
+  \caption{Real M57 noise-injection stress tests (all 19 frames averaged blindly, zero hand-picking). \textbf{Top ($+800\text{\,ADU}$, $\sim 32\times$ noise, $500\times 500\text{\,px}$):} single noisy exposure (3 stars detected), star-based registration ($9/18$ locked, $11.5\text{\,px}$ error; remaining 9 frames fall back to $(0,0)$ and wash out the ring), and full-image EM registration ($18/18$ locked, $1.02\text{\,px}$ error). \textbf{Bottom ($+1500\text{\,ADU}$, $\sim 60\times$ noise, $0$ detectable stars, $2\times 2$-binned display):} star-based registration fails on all $18/18$ non-reference frames ($19.4\text{\,px}$ error), smearing M57 into a bloated diagonal haze, whereas full-image EM ($16/18$ locked, $1.53\text{\,px}$ error) preserves a compact, brighter ring and its dark central cavity.}
+  \label{fig:m57_lowsnr800}
+\end{figure*}
+
+As shown in Figures~\ref{fig:m57_noise_curve} and~\ref{fig:m57_lowsnr800}, star-based registration hits a sharp phase transition once individual-frame detections drop below $\sim 5$ stars: at $+800\text{\,ADU}$ only $9/18$ frames lock ($11.50\text{\,px}$ median error), and at $+1500\text{\,ADU}$ ($60\times$ noise, $3600\times$ lower SNR) star detection finds \textbf{zero stars} and fails on $18/18$ frames ($19.42\text{\,px}$ error). Full-image EM still locks $16/18$ frames at $1.53\text{\,px}$ median error.
+
+\subsection{Synthetic Photon-Starved Benchmark ($N=200$, $\text{SNR}=0.15\text{--}2.0$)}
+The full power of Soft-EM emerges when \emph{many} ultra-faint exposures are available (as in short-exposure lucky imaging, smartphone bursts, or cryo-EM). We take our clean M57 luminance template ($128\times 128$, normalized peak $=1.0$), generate $N=200$ frames with uniform random drifts $\Delta x_k, \Delta y_k \in [-16, +16]\text{\,px}$, and add Gaussian noise $\sigma = 1/\text{SNR}$ across $\text{SNR} \in [0.15, 2.0]$. We compare four methods:
+\begin{enumerate}
+  \item \textbf{Naive Unaligned Mean}: simple average without alignment.
+  \item \textbf{Star/Peak Registration}: $5\sigma$ local-peak detection + RANSAC translation matching to Frame~0.
+  \item \textbf{Pairwise FFT Cross-Correlation}: hard peak alignment of each frame $k$ directly against Frame~0.
+  \item \textbf{Reference-Free Full-Image Soft-EM}: initialized blindly from the unaligned mean, running 20 leave-one-out iterations with Fourier M-step~\eqref{eq:fft_mstep} and coarse-to-fine E-step annealing ($\sigma_{\text{lp}}: 4.0 \to 2.8 \to 2.0\text{\,px}$).
+\end{enumerate}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=\columnwidth,
+      height=4.8cm,
+      xlabel={Single-Frame Peak Pixel SNR ($1/\sigma$)},
+      ylabel={Reconstruction NCC ($r$ vs.\ GT)},
+      xmode=log,
+      xmin=0.13, xmax=2.3,
+      ymin=0.10, ymax=1.03,
+      xtick={0.15,0.22,0.35,0.5,1.0,2.0},
+      xticklabels={0.15,0.22,0.35,0.50,1.0,2.0},
+      grid=both,
+      grid style={gray!20},
+      legend pos=south east,
+      legend style={font=\scriptsize, fill=white, fill opacity=0.9},
+      tick label style={font=\scriptsize},
+      label style={font=\footnotesize},
+    ]
+      \addplot[tealaccent, very thick, mark=*, mark size=2.2pt] coordinates {
+        (0.15, 0.9131) (0.22, 0.9535) (0.35, 0.9701) (0.50, 0.9744) (1.0, 0.9777) (2.0, 0.9838)
+      };
+      \addlegendentry{Full-Image Soft-EM}
+
+      \addplot[crimson, thick, mark=square*, mark size=2pt] coordinates {
+        (0.15, 0.2230) (0.22, 0.3172) (0.35, 0.4614) (0.50, 0.5799) (1.0, 0.9032) (2.0, 0.9735)
+      };
+      \addlegendentry{Star/Peak Reg ($5\sigma$)}
+
+      \addplot[amberaccent, thick, dashed, mark=triangle*, mark size=2.2pt] coordinates {
+        (0.15, 0.1611) (0.22, 0.2300) (0.35, 0.3812) (0.50, 0.5688) (1.0, 0.8889) (2.0, 0.9731)
+      };
+      \addlegendentry{Pairwise FFT vs.\ Frame 0}
+
+      \addplot[gray, dotted, thick] coordinates {
+        (0.15, 0.2217) (0.22, 0.3159) (0.35, 0.4604) (0.50, 0.5792) (1.0, 0.7569) (2.0, 0.8332)
+      };
+      \addlegendentry{Unaligned Mean}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Synthetic $N=200$ photon-starved SNR sweep. Below $\text{SNR}=0.50$, both star registration and pairwise FFT collapse to (or below) the unaligned mean, while Full-Image Soft-EM sustains $r>0.91$ down to $\text{SNR}=0.15$.}
+  \label{fig:sim_snr_sweep}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=\columnwidth,
+      height=4.5cm,
+      xlabel={EM Iteration},
+      ylabel={NCC ($r$ vs.\ Ground Truth)},
+      xmin=1, xmax=20,
+      ymin=0.30, ymax=1.02,
+      grid=both,
+      grid style={gray!20},
+      legend style={at={(0.97,0.64)}, anchor=east, font=\scriptsize, fill=white, fill opacity=0.9},
+      tick label style={font=\scriptsize},
+      label style={font=\footnotesize},
+    ]
+      \addplot[tealaccent, very thick, mark=*, mark size=1.5pt] coordinates {
+        (1,0.9287)(2,0.9568)(3,0.9638)(4,0.9666)(5,0.9657)(6,0.9650)(8,0.9645)(10,0.9574)(12,0.9550)(15,0.9539)(20,0.9535)
+      };
+      \addlegendentry{Soft-EM (Fourier Annealing)}
+
+      \addplot[crimson, thick, dashed, mark=x, mark size=2pt] coordinates {
+        (1,0.3994)(2,0.3820)(3,0.3755)(4,0.3702)(5,0.3652)(6,0.3708)(8,0.3668)(10,0.3680)(12,0.3645)(15,0.3654)(20,0.3576)
+      };
+      \addlegendentry{Soft-EM (Unregularized)}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Role of Fourier low-pass annealing at $\text{SNR}=0.22$ ($N=200$). Without E-step frequency annealing, frames lock onto high-frequency Nyquist noise (``Einstein from noise'', $r=0.36$, entropy collapses to $0.08\text{\,nats}$). With coarse-to-fine annealing, Soft-EM converges rapidly to $r=0.967 \to 0.954$.}
+  \label{fig:sim_convergence}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{sim_n200_comparison.png}\\[0.5em]
+  \includegraphics[width=0.92\textwidth]{sim_n200_progression.png}
+  \caption{Synthetic photon-starved benchmark ($N=200$ frames, peak pixel $\text{SNR}=0.22$, $\pm 16\text{\,px}$ random drift). \textbf{Top (2$\times$3 grid):} (a)~Ground truth M57; (b)~single frame (pure static, $r=0.03$); (c)~unaligned mean ($r=0.32$); (d)~star/peak registration ($0.01$ peaks/frame, $12.6\text{\,px}$ error, $r=0.32$); (e)~pairwise FFT vs.\ Frame~0 ($18.0\text{\,px}$ error, $r=0.23$); (f)~reference-free Full-Image Soft-EM ($3.77\text{\,px}$ error, \textbf{$r=0.95$}), cleanly recovering the ring, central cavity, bright lower-right lobe, and upper-right companion star. \textbf{Bottom:} Soft-EM crystallization across iterations 1--20 as posterior entropy $H$ drops from $6.2 \to 4.8\text{\,nats}$.}
+  \label{fig:sim_plates}
+\end{figure*}
+
+Figures~\ref{fig:sim_snr_sweep}--\ref{fig:sim_plates} reveal three critical lessons:
+\begin{enumerate}
+  \item \textbf{Pairwise registration fails below $\text{SNR}\approx 0.5$:} Correlating two noisy frames has noise variance $\propto \sigma^4$, so pairwise FFT locks onto random noise in Frame~0 ($18.0\text{\,px}$ error at $\text{SNR}=0.22$, \emph{worse} than not aligning at all!).
+  \item \textbf{Soft-EM breaks the single-frame SNR barrier:} By correlating each frame against the $N$-frame leave-one-out consensus $\mu_{-k}$ (whose noise is $\sqrt{N}\approx 14\times$ lower) and marginalizing over the shift posterior $q_k(\bm{s})$, Soft-EM achieves $r=0.954$ at $\text{SNR}=0.22$ and $r=0.913$ even at $\text{SNR}=0.15$ (noise $6.7\times$ brighter than the brightest pixel of the object).
+  \item \textbf{Frequency annealing is essential:} Figure~\ref{fig:sim_convergence} shows that unregularized Soft-EM immediately overfits high-frequency pixel noise ($r=0.36$), whereas coarse-to-fine Fourier low-pass annealing in the E-step locks onto true low-frequency signal first and achieves $r=0.967$.
+\end{enumerate}
+
+% ============================================================================
+\section{Discussion: Trade-Offs and Broader Imaging Regimes}
+\label{sec:discussion}
+% ============================================================================
+
+\subsection{Why Star-Based Registration Remains Superior in Star-Rich Deep-Sky Imaging}
+Despite EM's striking generality, our benchmarks show why conventional star-triangle registration + Winsorized clipping should remain the default for standard deep-sky DSLR sessions:
+\begin{itemize}
+  \item \textbf{Computational speed ($>200\times$ faster):} Star-based registration operates on $\sim 100$ scalar centroids ($0.04\text{\,s}$), whereas full-image EM processes $12.25\text{\,M}$ pixels per frame across 2D FFTs and Gauss--Newton passes ($10.8\text{--}11.3\text{\,s}$ for $\sim 20$ frames, or $\sim 2\text{\,min}$ for $200$ full-resolution DSLR frames).
+  \item \textbf{Global $360^\circ$ rotation and meridian-flip invariance:} Chiral triangle invariants handle arbitrary $0^\circ\text{--}360^\circ$ rotations, $180^\circ$ equatorial meridian flips, and $1000\text{\,px}$ pointing offsets in milliseconds. Full-image FFT EM must search an explicit rotation grid ($\pm 0.6^\circ$ here); covering $360^\circ$ at $0.1^\circ$ resolution would require $3{,}600$ 2D FFTs per frame.
+  \item \textbf{Immunity to sensor-fixed patterns:} Star detectors naturally ignore optical vignetting bowls, dust motes, and thermal amp glow. Full-image EM correlates \emph{all} spatial energy, requiring careful E-step background subtraction and despiking to avoid zero-lag sensor locking.
+  \item \textbf{Corner leverage and extreme outlier bounds:} On M31, star triangles weight outer corners equally with the center, yielding sharper corner stars ($12.59$ vs.\ $13.19\text{\,px}$). In temporal stacking (\code{--stack-mode em}), visual inspection of M31 also revealed faint dark walking-noise streaks from extreme $-5000\text{\,ADU}$ over-subtracted dark pixels retaining $1/K^2 \approx 12.8\%$ residual precision in~\eqref{eq:mstep_mu} at $K=2.8$, whereas Winsorized hard-clamping bounds every outlier at $\pm 2.8\sigma$. Setting the outlier M-step precision to zero ($\text{prec}_k = w_{k,c} r_k$) resolves this cleanly.
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Engineering decision matrix comparing Star-Based Registration + Winsorized vs.\ Full-Image EM.}
+  \label{tab:tradeoffs}
+  \scriptsize
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    Property / Regime & Star-Reg + Winsorized & Full-Image EM \\
+    \midrule
+    Registration speed (20 fr) & \textbf{0.04\,s} & 10.8\,s \\
+    $360^\circ$ rotation / meridian flip & \textbf{Native (instant)} & Limited grid \\
+    Sensor-fixed pattern immunity & \textbf{High} & Needs proxy \\
+    Corner star FWHM (M31) & \textbf{12.59\,px} & 13.19\,px \\
+    Ultra-low SNR ($\text{SNR} < 0.5$) & Fails ($r\le 0.58$) & \textbf{Succeeds ($r\ge 0.91$)} \\
+    Starless / extended scenes & Not applicable & \textbf{Native} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Real-World Regimes Where Full-Image EM Generalizes}
+Because full-image EM makes no assumptions about point sources, it extends naturally to four major domains beyond traditional deep-sky astrophotography:
+\begin{enumerate}
+  \item \textbf{Smartphone \& Handheld Night-Mode Burst Photography:} Mobile sensors have tiny pixel wells ($0.8\text{--}1.4\,\mu\text{m}$) and short handheld exposures ($1/30\text{--}1/4\text{\,s}$) to avoid motion blur. Scenes rarely contain point-source stars, and dark shadows sit well below $\text{SNR}=1$. Full-image Soft-EM (combined with multi-scale coarse-to-fine alignment) can align and merge $30\text{--}100$ noisy handheld raw frames without relying on sparse keypoints.
+  \item \textbf{Daytime, Low-Contrast, Planetary, Lunar, and Solar Imaging:} Daytime burst super-resolution, cloud/fog penetration, and lunar/solar/planetary lucky imaging contain only extended textures (craters, granulation, atmospheric bands) where star detectors cannot operate at all.
+  \item \textbf{Narrowband Deep-Sky \& Short-Exposure Lucky Imaging:} Ultra-narrowband filters ($3\text{\,nm}$ $\text{H}\alpha$, $[\text{O\,III}]$, $[\text{S\,II}]$) and sub-second CMOS lucky imaging suppress stellar flux heavily; pooling faint diffuse emission across the full frame lets EM align exposures with $<3$ visible stars.
+  \item \textbf{Photon-Limited Scientific Microscopy \& Cryo-EM:} Live-cell fluorescence microscopy (constrained by phototoxicity) and single-particle cryo-EM operate natively at $\text{SNR} \ll 1$ with $N \gg 100$ frames---precisely the regime of Figure~\ref{fig:sim_plates}.
+\end{enumerate}
+
+\subsection{Recommended Hybrid Architecture}
+Rather than choosing one paradigm exclusively, a production imaging engine should combine both: execute star-triangle registration first ($0.04\text{\,s}$), and automatically fall back to full-image EM registration whenever fewer than $\sim 10$ stars are detected per frame or when the user specifies an extended/starless target. Both modes are preserved side-by-side in \code{cpp\_stacker/} via \code{--reg-mode stars|em-image} and \code{--stack-mode winsorized|em}.
+
+% ============================================================================
+\section{Conclusion}
+% ============================================================================
+We implemented and benchmarked both temporal pixel-space EM stacking and star-free full-image EM registration alongside our existing star-triangle + Winsorized pipeline in C++20/OpenMP. On star-rich real DSLR datasets (M57 and M31), both approaches achieve near-identical astrometric alignment ($0.11\text{--}0.36\text{\,px}$ median agreement) and photometric fidelity ($r_{\text{lin}} \ge 0.9996$, all 9 anti-cheat gates passed). Once signal-to-noise drops into the photon-starved regime---both in noise-injected real M57 exposures ($32\times$--$60\times$ noise, $0\text{--}3$ stars) and synthetic $N=200$ stacks down to peak $\text{SNR}=0.15$---star-based registration and pairwise FFT collapse while reference-free Full-Image Soft-EM with Fourier low-pass annealing cleanly recovers the target ($r=0.91\text{--}0.97$). Keeping both methods in a unified engine delivers the speed and $360^\circ$ robustness of star-triangle registration for bright night skies alongside the universal low-light generality of full-image Expectation-Maximization.
+
+\end{document}

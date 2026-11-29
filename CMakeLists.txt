@@ -17,6 +17,7 @@ add_executable(astro_stacker
     cpp_stacker/src/demosaic.cpp
     cpp_stacker/src/star_detector.cpp
     cpp_stacker/src/registration.cpp
+    cpp_stacker/src/em_registration.cpp
     cpp_stacker/src/flat_field.cpp
     cpp_stacker/src/integrator.cpp
     cpp_stacker/src/io_export.cpp

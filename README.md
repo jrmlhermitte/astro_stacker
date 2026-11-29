@@ -116,6 +116,20 @@ Reuse a saved session flat on another target from the same optical train:
   --out-preview-tif other_target_preview16.tif
 ```
 
+Run star-free full-image Expectation Maximization registration (`--reg-mode em-image`) and temporal EM stacking (`--stack-mode em`) for low-SNR / star-starved frames:
+
+```bash
+./cpp_stacker/build/astro_stacker \
+  --lights /path/to/lights \
+  --darks /path/to/darks \
+  --reg-mode em-image \
+  --stack-mode em \
+  --em-reg-log em_reg_stats.json \
+  --em-log em_stack_stats.json \
+  --out-tif stack_em_linear32.tif \
+  --out-preview-tif stack_em_preview16.tif
+```
+
 ---
 
 ## CLI Reference
@@ -132,6 +146,11 @@ Run `astro_stacker --help` to view all options.
 | `--out-npy <file.npy>` | * | 32-bit float RGB NumPy array of shape `(H, W, 3)` |
 | `--out-transforms <file.json>` | * | Per-frame registration transforms, inlier counts, and weights |
 | `--ref-frame <filename>` | No | Pin a specific light frame as the coordinate reference (default: auto-select sharpest) |
+| `--reg-mode <mode>` | No | Registration mode: `stars` (default) or `em-image` (star-free cryo-EM-style alignment) |
+| `--em-reg-log <file.json>` | No | Write detailed EM registration diagnostics and timing stats to JSON |
+| `--stack-mode <mode>` | No | Temporal stacking mode: `winsorized` (default) or `em` |
+| `--em-log <file.json>` | No | Write detailed EM stacking hyperparameters and stats to JSON |
+| `--sim-add-noise <ADU>` | No | Inject deterministic Gaussian noise for low-SNR registration/stacking benchmarks |
 | `--flat-mode <mode>` | No | Synthetic flat mode: `none` (default), `motes-self`, `motes-iter`, `full-self`, `full-iter` |
 | `--flat-chroma <mode>` | No | Flat chromaticity: `coupled` (default) or `per-channel` |
 | `--flat-iters <N>` | No | Iterations for `motes-iter` / `full-iter` (default: `3`) |
@@ -143,6 +162,24 @@ Run `astro_stacker --help` to view all options.
 *\* At least one `--out-*` flag must be specified.*
 
 On completion, `astro_stacker` prints a structured JSON summary to `stdout` (frame counts, selected reference, flat-field statistics, and per-stage wall-clock timings), making it straightforward to wrap in scripts or a future UI.
+
+---
+
+## Daylight Astronomy Experiment (Blind EM Notes)
+
+An experimental goal for `--reg-mode em-image` is recovering daytime stars from bright-sky exposures **without** relying on star detection or a sidereal motion prior. Because blind Soft-EM hits a sharp sample-complexity cliff ($N \propto M / \text{SNR}_{\text{frame}}^6$) below $\text{SNR}_{\text{frame}} \lesssim 1$, the capture setup needs to keep single-frame combined star SNR $\gtrsim 2$:
+
+### Capture Checklist (Smartphone / Small Telephoto)
+1. **Lens & Target:** Use a **telephoto lens (3×–5× on a phone, or DSLR telephoto)** aimed near zenith at a bright star away from the Sun (e.g., **Vega**, **Arcturus**, or **Capella**; on a 5× phone telephoto, Vega alone is $\text{SNR}_1 \approx 4\text{--}5$ per frame and nearby mag 4 stars like $\varepsilon/\zeta$ Lyrae serve as faint-star verification). Avoid the wide 1× lens for full daylight, where $\text{SNR}_{\text{frame}} \lesssim 0.8$.
+2. **RAW Only:** Capture uncompressed **10-bit/12-bit RAW (`.DNG` / `.CR2`)** with all HDR, Night Mode, and computational processing disabled.
+3. **Infinity Focus:** Manually focus on a distant horizon/building/cloud edge *before* tilting up, then lock focus.
+4. **Exposure:** Base ISO (50–100) and manual shutter speed (~1/200 s to 1/1000 s) so the sky histogram sits around **60–75%** with **Red and Green unclipped** (Blue saturates first due to Rayleigh scattering).
+5. **Stationary Burst:** Mount on a tripod/stable surface and capture **300–2,000+ frames** over **3–15 minutes** (sidereal drift across the stationary sensor automatically enables high-SNR PRNU flat-fielding).
+
+### Processing Steps
+1. **Sensor-space flat-fielding:** Divide each frame by the sensor-space temporal median to remove PRNU (~0.5–1.5%), vignetting, and dust motes (otherwise EM locks onto the sensor instead of the sky).
+2. **Channel selection & high-pass:** Drop the Blue channel (use Red, or inverse-variance-weighted Red + Green) and subtract a local smooth background (~10–15 px) to suppress sky gradients and thin haze.
+3. **Blind EM alignment & stacking:** Run `--reg-mode em-image --stack-mode em` (note: smartphone `.DNG` files require either a Python prototype or the planned `LibRaw` dynamic geometry generalization noted below).
 
 ---
 
