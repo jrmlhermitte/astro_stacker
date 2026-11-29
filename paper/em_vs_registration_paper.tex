@@ -235,8 +235,9 @@ We inject deterministic i.i.d.\ Gaussian noise ($\sigma_{\text{add}} \in \{0, 30
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=\textwidth]{m57_lowsnr800_comparison.png}
-  \caption{Real M57 stress test at $+800\text{\,ADU}$ injected noise ($\sim 32\times$ native sky RMS, $500\times 500\text{\,px}$ crop). \textbf{Left:} single noisy exposure (M57 buried in snow, only 3 stars detected). \textbf{Center:} 19-frame stack with star-based registration ($9/18$ locked, $11.5\text{\,px}$ median error) washes out the ring and companion star. \textbf{Right:} 19-frame stack with full-image EM registration ($18/18$ locked, $1.02\text{\,px}$ error) cleanly recovers both M57 and the upper-right star.}
+  \includegraphics[width=\textwidth]{m57_lowsnr800_comparison.png}\\[0.5em]
+  \includegraphics[width=\textwidth]{m57_lowsnr1500_comparison.png}
+  \caption{Real M57 noise-injection stress tests (all 19 frames averaged blindly, zero hand-picking). \textbf{Top ($+800\text{\,ADU}$, $\sim 32\times$ noise, $500\times 500\text{\,px}$):} single noisy exposure (3 stars detected), star-based registration ($9/18$ locked, $11.5\text{\,px}$ error; remaining 9 frames fall back to $(0,0)$ and wash out the ring), and full-image EM registration ($18/18$ locked, $1.02\text{\,px}$ error). \textbf{Bottom ($+1500\text{\,ADU}$, $\sim 60\times$ noise, $0$ detectable stars, $2\times 2$-binned display):} star-based registration fails on all $18/18$ non-reference frames ($19.4\text{\,px}$ error), smearing M57 into a bloated diagonal haze, whereas full-image EM ($16/18$ locked, $1.53\text{\,px}$ error) preserves a compact, brighter ring and its dark central cavity.}
   \label{fig:m57_lowsnr800}
 \end{figure*}
 
