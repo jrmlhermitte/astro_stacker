@@ -72,6 +72,28 @@ std::vector<std::string> list_strict_cr2_files(const std::string& dir_path) {
     return files;
 }
 
+bool configure_sensor_geometry_from_directory(const std::string& dir_path) {
+    const std::vector<std::string> paths = list_strict_cr2_files(dir_path);
+    for (const auto& p : paths) {
+        LibRaw lr;
+        if (lr.open_file(p.c_str()) != LIBRAW_SUCCESS) continue;
+        const auto& sz = lr.imgdata.sizes;
+        if (sz.raw_width > 0 && sz.raw_height > 0 &&
+            sz.width > 0 && sz.height > 0 &&
+            sz.left_margin >= 8 &&
+            sz.top_margin + sz.height <= sz.raw_height &&
+            sz.left_margin + sz.width <= sz.raw_width) {
+            set_sensor_geometry(
+                sz.raw_width, sz.raw_height,
+                sz.top_margin, sz.left_margin,
+                sz.width, sz.height
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
 bool load_and_validate_cr2(const std::string& filepath, RawSensorFrame& out_frame) {
     RawFrameMeta& meta = out_frame.meta;
     meta = RawFrameMeta{};
@@ -203,12 +225,12 @@ bool load_and_validate_cr2(const std::string& filepath, RawSensorFrame& out_fram
         return true;
     }
 
-    // Partial-row salvage gate: if >= 80% of top active rows (>= 2285 rows for ACTIVE_H=2856)
+    // Partial-row salvage gate: if >= 80% of top active rows
     // are completely free of ADC overflow/underflow before end-of-stream bitstream corruption,
     // salvage [0, safe_rows) with an 8-row safety margin so MHC 5x5 + Lanczos-3 stencils never
     // touch corrupted rows.
-    // CAMERA-SPECIFIC: 2285 is 0.80 * 2856, and 1850.0 assumes ~2048 ADU black pedestal.
-    if (meta.cfa_is_rggb && contiguous_clean_rows >= 2285) {
+    const int min_salvage_rows = static_cast<int>(std::lround(0.80 * static_cast<double>(ACTIVE_H)));
+    if (meta.cfa_is_rggb && contiguous_clean_rows >= min_salvage_rows) {
         std::vector<uint32_t> top_hist(65536, 0);
         const int safe_rows = contiguous_clean_rows - 8;
         for (int r = 0; r < safe_rows; ++r) {

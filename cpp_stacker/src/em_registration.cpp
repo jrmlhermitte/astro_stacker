@@ -27,8 +27,6 @@ namespace {
 constexpr double PI = 3.14159265358979323846;
 constexpr double DEG_TO_RAD = PI / 180.0;
 constexpr double RAD_TO_DEG = 180.0 / PI;
-constexpr double CX_CENTER = (ACTIVE_W - 1) * 0.5;
-constexpr double CY_CENTER = (ACTIVE_H - 1) * 0.5;
 
 using cpx = std::complex<float>;
 

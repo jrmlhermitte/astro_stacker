@@ -49,10 +49,11 @@ struct CliArgs {
 void print_usage(std::ostream& os) {
     os << "astro_stacker " << APP_VERSION << " - C++20/OpenMP deep-sky astrophotography stacking engine\n\n"
        << "Usage:\n"
-       << "  astro_stacker --lights <dir> --darks <dir> [OUTPUTS...] [OPTIONS...]\n\n"
-       << "Required inputs:\n"
-       << "  --lights <dir>           Directory containing raw light .CR2 exposures\n"
-       << "  --darks <dir>            Directory containing raw dark .CR2 exposures\n\n"
+       << "  astro_stacker --lights <dir> [--darks <dir>] [OUTPUTS...] [OPTIONS...]\n\n"
+       << "Inputs:\n"
+       << "  --lights <dir>           Directory containing raw light .CR2 exposures (required)\n"
+       << "  --darks <dir>            Directory containing raw dark .CR2 exposures (optional;\n"
+       << "                           if omitted, optical-black pedestal subtraction only)\n\n"
        << "Outputs (specify at least one):\n"
        << "  --out-tif <file.tif>         32-bit IEEE-754 linear RGB TIFF\n"
        << "  --out-preview-tif <file.tif> 16-bit auto-stretched RGB preview TIFF\n"
@@ -125,9 +126,9 @@ CliArgs parse_cli(int argc, char** argv) {
     const bool has_any_output =
         !args.out_npy.empty() || !args.out_transforms.empty() ||
         !args.out_fits.empty() || !args.out_tif.empty() || !args.out_preview_tif.empty();
-    if (args.lights_dir.empty() || args.darks_dir.empty() || !has_any_output) {
+    if (args.lights_dir.empty() || !has_any_output) {
         throw std::runtime_error(
-            "Missing required arguments: --lights, --darks, and at least one output "
+            "Missing required arguments: --lights and at least one output "
             "(--out-tif, --out-preview-tif, --out-fits, --out-npy, or --out-transforms). "
             "Run with --help for full usage."
         );
@@ -157,11 +158,17 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // 1. Load & validate darks and lights (.CR2 strictly)
+        // 1. Auto-detect sensor geometry from lights and load & validate darks/lights (.CR2 strictly)
         const auto t0 = std::chrono::steady_clock::now();
+        if (!astro::configure_sensor_geometry_from_directory(args.lights_dir)) {
+            throw std::runtime_error("No readable .CR2 light frames found in " + args.lights_dir);
+        }
+
         std::vector<astro::RawSensorFrame> clean_darks;
         std::vector<astro::RawFrameMeta> dark_metas;
-        astro::load_cr2_directory(args.darks_dir, clean_darks, dark_metas);
+        if (!args.darks_dir.empty()) {
+            astro::load_cr2_directory(args.darks_dir, clean_darks, dark_metas);
+        }
 
         std::vector<astro::RawSensorFrame> clean_lights;
         std::vector<astro::RawFrameMeta> light_metas;
@@ -172,8 +179,13 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Zero clean light frames found in " + args.lights_dir);
         }
 
-        // 2. Build master dark & calibrate + demosaic all clean light frames
-        const std::vector<float> master_dark = astro::build_master_dark(clean_darks);
+        // 2. Build master dark (if darks provided) & calibrate + demosaic all clean light frames
+        std::vector<float> master_dark;
+        if (!clean_darks.empty()) {
+            master_dark = astro::build_master_dark(clean_darks);
+        } else if (!args.darks_dir.empty()) {
+            throw std::runtime_error("Zero clean dark frames found in " + args.darks_dir);
+        }
         const int n_lights = static_cast<int>(clean_lights.size());
         std::vector<std::vector<float>> rgb_frames(n_lights);
         std::vector<astro::FrameQuality> qualities(n_lights);
@@ -372,6 +384,8 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(4)
                   << "{\n"
                   << "  \"omp_max_threads\": " << omp_get_max_threads() << ",\n"
+                  << "  \"active_w\": " << astro::ACTIVE_W << ",\n"
+                  << "  \"active_h\": " << astro::ACTIVE_H << ",\n"
                   << "  \"darks_inspected\": " << dark_metas.size() << ",\n"
                   << "  \"darks_clean\": " << (dark_metas.size() - [&]() {
                          size_t bad = 0; for (const auto& m : dark_metas) if (!m.is_clean) ++bad; return bad;

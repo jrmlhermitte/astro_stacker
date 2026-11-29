@@ -12,6 +12,7 @@ namespace {
 
 constexpr int LANCZOS_A = 3;
 constexpr int LUT_RES = 4096;
+constexpr int MAX_STACK_FRAMES = 256;
 
 struct Lanczos3Lut {
     std::array<double, 2 * LANCZOS_A * LUT_RES + 1> table{};
@@ -285,7 +286,7 @@ inline double winsorized_weighted_combine(
         return s;
     }
 
-    constexpr int MAX_STACK = 64;
+    constexpr int MAX_STACK = MAX_STACK_FRAMES;
     double tmp[MAX_STACK];
     for (int i = 0; i < n; ++i) tmp[i] = vals[i];
     const double med0 = median_insertion_small(tmp, n);
@@ -375,7 +376,7 @@ inline double em_pixel_combine(
         return (n == 1) ? vals[0] : 0.0;
     }
 
-    constexpr int MAX_STACK = 64;
+    constexpr int MAX_STACK = MAX_STACK_FRAMES;
     double tmp[MAX_STACK];
     for (int i = 0; i < n; ++i) tmp[i] = vals[i];
     double mu = median_insertion_small(tmp, n);
@@ -496,7 +497,7 @@ std::vector<float> integrate_frames_em(
 
     // Initialize mu(p, ch) with temporal median, and initialize sigma_{k,c}^2 from sky MAD
     std::vector<double> mu_samp[3];
-    double sigma2[3][64];
+    double sigma2[3][MAX_STACK_FRAMES];
     double pi_ch[3] = {cfg.init_pi, cfg.init_pi, cfg.init_pi};
     double init_sigma[3] = {20.0, 20.0, 20.0};
 
@@ -507,7 +508,7 @@ std::vector<float> integrate_frames_em(
 
         #pragma omp parallel for schedule(static)
         for (size_t p = 0; p < n_samp; ++p) {
-            double buf[64];
+            double buf[MAX_STACK_FRAMES];
             int m = 0;
             const size_t base = p * static_cast<size_t>(n_act);
             for (int k = 0; k < n_act; ++k) {
@@ -547,11 +548,11 @@ std::vector<float> integrate_frames_em(
     const double inv_k2 = 1.0 / k2;
     const double one_minus_inv_k2 = 1.0 - inv_k2;
 
-    double sky_off[3][64] = {};
+    double sky_off[3][MAX_STACK_FRAMES] = {};
     double final_max_rel_change = 0.0;
     int iters_run = 0;
-    double frame_resp_acc_final[64] = {};
-    double frame_cnt_acc_final[64] = {};
+    double frame_resp_acc_final[MAX_STACK_FRAMES] = {};
+    double frame_cnt_acc_final[MAX_STACK_FRAMES] = {};
 
     for (int it = 0; it < cfg.global_iters; ++it) {
         ++iters_run;
@@ -561,19 +562,19 @@ std::vector<float> integrate_frames_em(
             const double log_prior_ratio = std::log(pi_ch[ch] / (1.0 - pi_ch[ch])) - std::log(cfg.outlier_scale);
             const double sky_cap = ref_sky_med[ch] + 3.0 * init_sigma[ch];
 
-            double sum_r_d[64] = {};
-            double sum_r_d2[64] = {};
-            double sum_r_sky[64] = {};
-            double sum_r_all[64] = {};
-            double sum_n_all[64] = {};
+            double sum_r_d[MAX_STACK_FRAMES] = {};
+            double sum_r_d2[MAX_STACK_FRAMES] = {};
+            double sum_r_sky[MAX_STACK_FRAMES] = {};
+            double sum_r_all[MAX_STACK_FRAMES] = {};
+            double sum_n_all[MAX_STACK_FRAMES] = {};
 
             #pragma omp parallel
             {
-                double loc_r_d[64] = {};
-                double loc_r_d2[64] = {};
-                double loc_r_sky[64] = {};
-                double loc_r_all[64] = {};
-                double loc_n_all[64] = {};
+                double loc_r_d[MAX_STACK_FRAMES] = {};
+                double loc_r_d2[MAX_STACK_FRAMES] = {};
+                double loc_r_sky[MAX_STACK_FRAMES] = {};
+                double loc_r_all[MAX_STACK_FRAMES] = {};
+                double loc_n_all[MAX_STACK_FRAMES] = {};
 
                 #pragma omp for schedule(static)
                 for (size_t p = 0; p < n_samp; ++p) {
@@ -585,7 +586,7 @@ std::vector<float> integrate_frames_em(
 
                     double num = 0.0;
                     double den = 0.0;
-                    double r_buf[64];
+                    double r_buf[MAX_STACK_FRAMES];
                     int valid_cnt = 0;
 
                     // E-step
@@ -638,7 +639,7 @@ std::vector<float> integrate_frames_em(
             }
 
             // M-step for zero-mean-anchored per-frame residual sky offset sky_off_{k,c}
-            double delta_b[64] = {};
+            double delta_b[MAX_STACK_FRAMES] = {};
             double mean_db = 0.0;
             for (int k = 0; k < n_act; ++k) {
                 delta_b[k] = (sum_r_sky[k] > 10.0) ? (sum_r_d[k] / sum_r_sky[k]) : 0.0;
@@ -650,8 +651,8 @@ std::vector<float> integrate_frames_em(
             }
 
             // M-step for per-frame variance sigma_{k,c}^2 with prior & Kish-safe clamp
-            double raw_var[64];
-            double sorted_var[64];
+            double raw_var[MAX_STACK_FRAMES];
+            double sorted_var[MAX_STACK_FRAMES];
             for (int k = 0; k < n_act; ++k) {
                 const double db_k = delta_b[k] - mean_db;
                 const double var_k = (sum_r_sky[k] > 10.0)
@@ -705,9 +706,9 @@ std::vector<float> integrate_frames_em(
 
     // Compute per-channel M-step frame weights combining PSF/SNR prior with EM empirical inverse variance,
     // clamped to [weight_min_rel, weight_max_rel] to maintain high Kish effective sample size.
-    double w_frame[3][64];
+    double w_frame[3][MAX_STACK_FRAMES];
     for (int ch = 0; ch < 3; ++ch) {
-        double sv[64];
+        double sv[MAX_STACK_FRAMES];
         for (int k = 0; k < n_act; ++k) sv[k] = sigma2[ch][k];
         const double med_v = std::max(1.0, median_insertion_small(sv, n_act));
         double sw = 0.0;
@@ -768,15 +769,15 @@ std::vector<float> integrate_frames_em(
         double loc_pf = 0.0;
         double loc_pc = 0.0;
 
-        double vals_r[64];
-        double vals_g[64];
-        double vals_b[64];
-        double var_r[64];
-        double var_g[64];
-        double var_b[64];
-        double fw_r[64];
-        double fw_g[64];
-        double fw_b[64];
+        double vals_r[MAX_STACK_FRAMES];
+        double vals_g[MAX_STACK_FRAMES];
+        double vals_b[MAX_STACK_FRAMES];
+        double var_r[MAX_STACK_FRAMES];
+        double var_g[MAX_STACK_FRAMES];
+        double var_b[MAX_STACK_FRAMES];
+        double fw_r[MAX_STACK_FRAMES];
+        double fw_g[MAX_STACK_FRAMES];
+        double fw_b[MAX_STACK_FRAMES];
 
         #pragma omp for schedule(static)
         for (int r = 0; r < ACTIVE_H; ++r) {
@@ -913,8 +914,10 @@ std::vector<float> integrate_frames(
     if (n_act == 0 || weight_sum <= 0.0) {
         throw std::runtime_error("Zero active frames in integrate_frames");
     }
-    if (n_act > 64) {
-        throw std::runtime_error("Active frame count exceeds fixed stack buffer (64)");
+    if (n_act > MAX_STACK_FRAMES) {
+        throw std::runtime_error(
+            "Active frame count exceeds fixed stack buffer (" + std::to_string(MAX_STACK_FRAMES) + ")"
+        );
     }
 
     // Estimate per-channel reference sky median on interior strided grid for PSF-tolerance floor
@@ -963,10 +966,10 @@ std::vector<float> integrate_frames(
         const double ny = ry * inv_h_norm;
         float* dst_row = stack_out.data() + static_cast<size_t>(r) * ACTIVE_W * 3;
 
-        double vals_r[64];
-        double vals_g[64];
-        double vals_b[64];
-        double pix_w[64];
+        double vals_r[MAX_STACK_FRAMES];
+        double vals_g[MAX_STACK_FRAMES];
+        double vals_b[MAX_STACK_FRAMES];
+        double pix_w[MAX_STACK_FRAMES];
 
         for (int c = 0; c < ACTIVE_W; ++c) {
             const double rx = static_cast<double>(c) - cx_center;

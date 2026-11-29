@@ -12,9 +12,16 @@ namespace astro {
 namespace {
 
 constexpr int BLK = 4;
-constexpr int GH = (ACTIVE_H + BLK - 1) / BLK; // 714
-constexpr int GW = (ACTIVE_W + BLK - 1) / BLK; // 1073
-constexpr size_t GPIX = static_cast<size_t>(GH) * GW;
+constexpr int MAX_FLAT_FRAMES = 256;
+int GH = (ACTIVE_H + BLK - 1) / BLK;
+int GW = (ACTIVE_W + BLK - 1) / BLK;
+size_t GPIX = static_cast<size_t>(GH) * GW;
+
+void sync_flat_grid_dims() {
+    GH = (ACTIVE_H + BLK - 1) / BLK;
+    GW = (ACTIVE_W + BLK - 1) / BLK;
+    GPIX = static_cast<size_t>(GH) * static_cast<size_t>(GW);
+}
 
 inline double median_small_d(double* a, int n) {
     if (n <= 0) return 1.0;
@@ -202,12 +209,12 @@ std::vector<double> compute_sensor_space_median(
 
     #pragma omp parallel for schedule(static)
     for (int gr = 0; gr < GH; ++gr) {
-        double vals[64];
-        double devs[64];
+        double vals[MAX_FLAT_FRAMES];
+        double devs[MAX_FLAT_FRAMES];
         const size_t roff = static_cast<size_t>(gr) * GW;
         for (int gc = 0; gc < GW; ++gc) {
             int cnt = 0;
-            for (int f = 0; f < n_frames && cnt < 64; ++f) {
+            for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                 if (gr < valid_grid_rows[f]) {
                     vals[cnt++] = frame_grids[f][ch][roff + gc];
                 }
@@ -216,7 +223,7 @@ std::vector<double> compute_sensor_space_median(
                 out[roff + gc] = 1.0;
                 continue;
             }
-            double tmp[64];
+            double tmp[MAX_FLAT_FRAMES];
             for (int i = 0; i < cnt; ++i) tmp[i] = vals[i];
             const double med = median_small_d(tmp, cnt);
             for (int i = 0; i < cnt; ++i) devs[i] = std::abs(vals[i] - med);
@@ -342,11 +349,11 @@ std::vector<double> refine_motes_iterative_sky(
         for (int gr = 0; gr < GH; ++gr) {
             const double ry = (gr + 0.5) * BLK - cy_full;
             const size_t roff = static_cast<size_t>(gr) * GW;
-            double vals[64];
+            double vals[MAX_FLAT_FRAMES];
             for (int gc = 0; gc < GW; ++gc) {
                 const double rx = (gc + 0.5) * BLK - cx_full;
                 int cnt = 0;
-                for (int f = 0; f < n_frames && cnt < 64; ++f) {
+                for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                     if (!inv_tr[f].valid) continue;
                     const auto& t = transforms[f];
                     const double fx = cx_full + (t.m00 * rx + t.m01 * ry + t.tx);
@@ -368,12 +375,12 @@ std::vector<double> refine_motes_iterative_sky(
         for (int gr = 0; gr < GH; ++gr) {
             const double fy = (gr + 0.5) * BLK - cy_full;
             const size_t roff = static_cast<size_t>(gr) * GW;
-            double rats[64];
+            double rats[MAX_FLAT_FRAMES];
             for (int gc = 0; gc < GW; ++gc) {
                 const double fx = (gc + 0.5) * BLK - cx_full;
                 const double cur_v = std::max(0.2, v_motes[roff + gc]);
                 int cnt = 0;
-                for (int f = 0; f < n_frames && cnt < 64; ++f) {
+                for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                     if (!inv_tr[f].valid || gr >= valid_grid_rows[f]) continue;
                     const auto& it = inv_tr[f];
                     const double dfx = fx - it.tx;
@@ -584,6 +591,7 @@ std::vector<float> estimate_synthetic_flat(
     const FlatFieldConfig& cfg,
     FlatFieldStats& stats_out
 ) {
+    sync_flat_grid_dims();
     stats_out = FlatFieldStats{};
     if (cfg.mode == FlatMode::None) {
         return std::vector<float>(ACTIVE_PIXELS * 3, 1.0f);

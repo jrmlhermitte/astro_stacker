@@ -10,8 +10,6 @@ namespace astro {
 
 namespace {
 
-constexpr double CX_CENTER = (ACTIVE_W - 1) * 0.5;
-constexpr double CY_CENTER = (ACTIVE_H - 1) * 0.5;
 constexpr double RAD_TO_DEG = 180.0 / 3.14159265358979323846;
 
 std::vector<DetectedStar> pick_isolated_bright_stars(
