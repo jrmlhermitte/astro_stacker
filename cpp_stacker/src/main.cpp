@@ -9,6 +9,7 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <omp.h>
@@ -29,6 +30,8 @@ struct CliArgs {
     std::string out_fits;
     std::string out_tif;
     std::string out_preview_tif;
+    std::string stack_mode = "winsorized";
+    std::string em_log;
     std::string flat_mode = "none";
     std::string flat_chroma = "coupled";
     std::string save_flat;
@@ -51,9 +54,11 @@ void print_usage(std::ostream& os) {
        << "  --out-fits <file.fits>       32-bit IEEE-754 linear RGB FITS cube\n"
        << "  --out-npy <file.npy>         32-bit float RGB NumPy array (H, W, 3)\n"
        << "  --out-transforms <file.json> Per-frame registration transforms & weights\n\n"
-       << "Registration & flat-field options:\n"
+       << "Registration, stacking & flat-field options:\n"
        << "  --ref-frame <filename>       Pin a specific light frame as reference grid\n"
        << "                               (default: automatically select sharpest frame)\n"
+       << "  --stack-mode <mode>          Temporal stacking mode: winsorized (default), em\n"
+       << "  --em-log <file.json>         Write detailed EM hyperparameters & stats JSON\n"
        << "  --flat-mode <mode>           Synthetic sensor-space flat-field mode:\n"
        << "                               none (default), motes-self, motes-iter,\n"
        << "                               full-self, full-iter\n"
@@ -95,6 +100,8 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (key == "--out-fits") args.out_fits = next_val();
         else if (key == "--out-tif") args.out_tif = next_val();
         else if (key == "--out-preview-tif") args.out_preview_tif = next_val();
+        else if (key == "--stack-mode") args.stack_mode = next_val();
+        else if (key == "--em-log") args.em_log = next_val();
         else if (key == "--flat-mode") args.flat_mode = next_val();
         else if (key == "--flat-chroma") args.flat_chroma = next_val();
         else if (key == "--save-flat") args.save_flat = next_val();
@@ -200,7 +207,7 @@ int main(int argc, char** argv) {
         } else {
             ref_idx = astro::select_sharpest_reference_frame(qualities);
         }
-        const std::vector<astro::FrameTransform> transforms = astro::register_all_frames(qualities, ref_idx);
+        std::vector<astro::FrameTransform> transforms = astro::register_all_frames(qualities, ref_idx);
         const auto t4 = std::chrono::steady_clock::now();
 
         // 3b. Optional synthetic / empirical flat-field estimation & application in sensor coordinates
@@ -226,7 +233,12 @@ int main(int argc, char** argv) {
         const auto t4b = std::chrono::steady_clock::now();
 
         // 4. Integrate stack
-        const std::vector<float> stacked_rgb = astro::integrate_frames(rgb_frames, transforms);
+        const astro::StackMode stack_mode_enum = astro::parse_stack_mode(args.stack_mode);
+        astro::EmConfig em_cfg{};
+        astro::EmStats em_stats{};
+        const std::vector<float> stacked_rgb = astro::integrate_frames(
+            rgb_frames, transforms, stack_mode_enum, em_cfg, &em_stats
+        );
         const auto t5 = std::chrono::steady_clock::now();
 
         // 5. Export outputs
@@ -235,6 +247,49 @@ int main(int argc, char** argv) {
         }
         if (!args.out_transforms.empty()) {
             astro::write_transforms_json(args.out_transforms, qualities[ref_idx].filename, transforms);
+        }
+        if (!args.em_log.empty() && em_stats.active) {
+            std::ofstream ofs(args.em_log);
+            if (!ofs) {
+                throw std::runtime_error("Cannot open --em-log for writing: " + args.em_log);
+            }
+            ofs << std::fixed << std::setprecision(6)
+                << "{\n"
+                << "  \"stack_mode\": \"" << args.stack_mode << "\",\n"
+                << "  \"config\": {\n"
+                << "    \"global_iters\": " << em_stats.config.global_iters << ",\n"
+                << "    \"pixel_iters\": " << em_stats.config.pixel_iters << ",\n"
+                << "    \"sample_stride\": " << em_stats.config.sample_stride << ",\n"
+                << "    \"init_pi\": " << em_stats.config.init_pi << ",\n"
+                << "    \"pi_min\": " << em_stats.config.pi_min << ",\n"
+                << "    \"pi_max\": " << em_stats.config.pi_max << ",\n"
+                << "    \"outlier_scale\": " << em_stats.config.outlier_scale << ",\n"
+                << "    \"prior_strength\": " << em_stats.config.prior_strength << ",\n"
+                << "    \"weight_min_rel\": " << em_stats.config.weight_min_rel << ",\n"
+                << "    \"weight_max_rel\": " << em_stats.config.weight_max_rel << ",\n"
+                << "    \"sig_alpha\": " << em_stats.config.sig_alpha << "\n"
+                << "  },\n"
+                << "  \"convergence\": {\n"
+                << "    \"sampled_pixels\": " << em_stats.sampled_pixels << ",\n"
+                << "    \"global_iters_run\": " << em_stats.global_iters_run << ",\n"
+                << "    \"final_max_rel_sigma_change\": " << em_stats.final_max_rel_sigma_change << ",\n"
+                << "    \"final_pi_rgb\": [" << em_stats.final_pi[0] << ", " << em_stats.final_pi[1] << ", " << em_stats.final_pi[2] << "],\n"
+                << "    \"mean_inlier_resp_rgb\": [" << em_stats.mean_inlier_resp[0] << ", " << em_stats.mean_inlier_resp[1] << ", " << em_stats.mean_inlier_resp[2] << "],\n"
+                << "    \"outlier_frac_lt_05_rgb\": [" << em_stats.outlier_frac_lt_05[0] << ", " << em_stats.outlier_frac_lt_05[1] << ", " << em_stats.outlier_frac_lt_05[2] << "],\n"
+                << "    \"kish_n_eff\": " << em_stats.kish_n_eff << ",\n"
+                << "    \"kish_n_eff_prior\": " << em_stats.kish_n_eff_prior << "\n"
+                << "  },\n"
+                << "  \"frames\": [\n";
+            for (size_t k = 0; k < em_stats.frame_names.size(); ++k) {
+                ofs << "    {\"filename\": \"" << em_stats.frame_names[k] << "\", "
+                    << "\"sigma_r\": " << em_stats.frame_sigma_r[k] << ", "
+                    << "\"sigma_g\": " << em_stats.frame_sigma_g[k] << ", "
+                    << "\"sigma_b\": " << em_stats.frame_sigma_b[k] << ", "
+                    << "\"eff_weight\": " << em_stats.frame_eff_weight[k] << ", "
+                    << "\"mean_resp\": " << em_stats.frame_mean_resp[k] << "}"
+                    << (k + 1 < em_stats.frame_names.size() ? "," : "") << "\n";
+            }
+            ofs << "  ]\n}\n";
         }
         if (!args.out_fits.empty()) {
             astro::write_fits_f32_rgb(args.out_fits, stacked_rgb);
@@ -257,6 +312,7 @@ int main(int argc, char** argv) {
                   << "  \"lights_inspected\": " << light_metas.size() << ",\n"
                   << "  \"lights_clean\": " << n_lights << ",\n"
                   << "  \"selected_reference\": \"" << qualities[ref_idx].filename << "\",\n"
+                  << "  \"stack_mode\": \"" << args.stack_mode << "\",\n"
                   << "  \"ref_detected_stars\": " << qualities[ref_idx].star_count << ",\n"
                   << "  \"ref_moment_fwhm_px\": " << qualities[ref_idx].median_fwhm_px << ",\n"
                   << "  \"flat_field\": {\n"
