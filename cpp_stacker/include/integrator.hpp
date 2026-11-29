@@ -20,7 +20,7 @@ struct EmConfig {
     double init_pi = 0.03;
     double pi_min = 1e-4;
     double pi_max = 0.25;
-    double outlier_scale = 8.0;     // sigma_out = outlier_scale * sigma_in
+    double outlier_scale = 3.5;     // sigma_out = outlier_scale * sigma_in
     double prior_strength = 0.25;   // fractional prior weight toward ensemble median variance
     double weight_min_rel = 0.35;   // floor on relative frame weight to protect Kish N_eff
     double weight_max_rel = 1.85;   // ceiling on relative frame weight to protect Kish N_eff
