@@ -352,12 +352,14 @@ inline double compute_kish_n_eff(const std::vector<double>& w) {
     return (s2 > 0.0) ? ((s1 * s1) / s2) : 0.0;
 }
 
-// Per-pixel EM mixture E/M loop for fixed per-frame variances sigma2[k] and outlier prior pi.
+// Per-pixel EM mixture E/M loop for fixed per-frame variances sigma2[k], M-step frame weights w_frame[k],
+// and outlier prior pi.
 // Model: I_k(x) ~ (1 - pi) * N(mu, v_in_k) + pi * N(mu, K^2 * v_in_k),
 // where v_in_k = sigma2[k] + (sig_alpha * max(0, mu - ref_sky_med))^2.
 inline double em_pixel_combine(
     const double* vals,
     const double* frame_var,
+    const double* frame_w,
     int n,
     double pi,
     double outlier_scale,
@@ -398,7 +400,7 @@ inline double em_pixel_combine(
             const double r = 1.0 / (1.0 + std::exp(z));
             resp[i] = r;
 
-            const double prec = (r + (1.0 - r) * inv_k2) / v_in;
+            const double prec = frame_w[i] * (r + (1.0 - r) * inv_k2) * (frame_var[i] / v_in);
             num += prec * vals[i];
             den += prec;
         }
@@ -680,16 +682,36 @@ std::vector<float> integrate_frames_em(
         }
     }
 
-    // Compute effective per-frame weights from converged EM inverse variances & mean responsibilities
+    // Compute per-channel M-step frame weights combining PSF/SNR prior with EM empirical inverse variance,
+    // clamped to [weight_min_rel, weight_max_rel] to maintain high Kish effective sample size.
+    double w_frame[3][64];
+    for (int ch = 0; ch < 3; ++ch) {
+        double sv[64];
+        for (int k = 0; k < n_act; ++k) sv[k] = sigma2[ch][k];
+        const double med_v = std::max(1.0, median_insertion_small(sv, n_act));
+        double sw = 0.0;
+        for (int k = 0; k < n_act; ++k) {
+            const double inv_var_ratio = med_v / std::max(1.0, sigma2[ch][k]);
+            const double raw_wk = std::pow(std::max(1e-3, prior_w[k]), cfg.psf_prior_gamma)
+                                * std::pow(inv_var_ratio, cfg.var_emp_beta);
+            w_frame[ch][k] = std::clamp(raw_wk, cfg.weight_min_rel, cfg.weight_max_rel);
+            sw += w_frame[ch][k];
+        }
+        if (sw > 0.0) {
+            const double sc = static_cast<double>(n_act) / sw;
+            for (int k = 0; k < n_act; ++k) w_frame[ch][k] *= sc;
+        }
+    }
+
+    // Compute effective per-frame weights for transforms.json & Kish N_eff audit
     std::vector<double> eff_w(n_act, 1.0);
     std::vector<double> frame_mean_r(n_act, 1.0);
     double sum_eff_w = 0.0;
     for (int k = 0; k < n_act; ++k) {
         const double mr = (frame_cnt_acc_final[k] > 0.0) ? (frame_resp_acc_final[k] / frame_cnt_acc_final[k]) : 1.0;
         frame_mean_r[k] = mr;
-        const double lum_prec =
-            0.25 / sigma2[0][k] + 0.50 / sigma2[1][k] + 0.25 / sigma2[2][k];
-        eff_w[k] = mr * lum_prec;
+        const double lum_w = 0.25 * w_frame[0][k] + 0.50 * w_frame[1][k] + 0.25 * w_frame[2][k];
+        eff_w[k] = mr * lum_w;
         sum_eff_w += eff_w[k];
     }
     if (sum_eff_w > 0.0) {
@@ -731,6 +753,9 @@ std::vector<float> integrate_frames_em(
         double var_r[64];
         double var_g[64];
         double var_b[64];
+        double fw_r[64];
+        double fw_g[64];
+        double fw_b[64];
 
         #pragma omp for schedule(static)
         for (int r = 0; r < ACTIVE_H; ++r) {
@@ -763,6 +788,9 @@ std::vector<float> integrate_frames_em(
                     var_r[m] = sigma2[0][k];
                     var_g[m] = sigma2[1][k];
                     var_b[m] = sigma2[2][k];
+                    fw_r[m] = w_frame[0][k];
+                    fw_g[m] = w_frame[1][k];
+                    fw_b[m] = w_frame[2][k];
                     ++m;
                 }
 
@@ -770,13 +798,13 @@ std::vector<float> integrate_frames_em(
                     double mr0 = 1.0, mr1 = 1.0, mr2 = 1.0;
                     double oc0 = 0.0, oc1 = 0.0, oc2 = 0.0;
                     dst_row[3 * c + 0] = static_cast<float>(em_pixel_combine(
-                        vals_r, var_r, m, pi_ch[0], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[0], cfg.pixel_iters, mr0, oc0
+                        vals_r, var_r, fw_r, m, pi_ch[0], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[0], cfg.pixel_iters, mr0, oc0
                     ));
                     dst_row[3 * c + 1] = static_cast<float>(em_pixel_combine(
-                        vals_g, var_g, m, pi_ch[1], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[1], cfg.pixel_iters, mr1, oc1
+                        vals_g, var_g, fw_g, m, pi_ch[1], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[1], cfg.pixel_iters, mr1, oc1
                     ));
                     dst_row[3 * c + 2] = static_cast<float>(em_pixel_combine(
-                        vals_b, var_b, m, pi_ch[2], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[2], cfg.pixel_iters, mr2, oc2
+                        vals_b, var_b, fw_b, m, pi_ch[2], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[2], cfg.pixel_iters, mr2, oc2
                     ));
                     loc_resp[0] += mr0;
                     loc_resp[1] += mr1;

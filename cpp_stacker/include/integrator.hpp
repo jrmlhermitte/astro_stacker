@@ -22,8 +22,10 @@ struct EmConfig {
     double pi_max = 0.25;
     double outlier_scale = 8.0;     // sigma_out = outlier_scale * sigma_in
     double prior_strength = 0.25;   // fractional prior weight toward ensemble median variance
-    double weight_min_rel = 0.40;   // floor on relative frame weight to protect Kish N_eff
+    double weight_min_rel = 0.35;   // floor on relative frame weight to protect Kish N_eff
     double weight_max_rel = 1.85;   // ceiling on relative frame weight to protect Kish N_eff
+    double psf_prior_gamma = 1.0;   // exponent on registration PSF/SNR prior weight in M-step
+    double var_emp_beta = 0.5;      // exponent on empirical per-channel inverse-variance ratio in M-step
     double sig_alpha = 0.22;        // signal-proportional seeing tolerance above sky
 };
 
