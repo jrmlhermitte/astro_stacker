@@ -25,7 +25,7 @@ struct EmConfig {
     double weight_min_rel = 0.35;   // floor on relative frame weight to protect Kish N_eff
     double weight_max_rel = 1.85;   // ceiling on relative frame weight to protect Kish N_eff
     double psf_prior_gamma = 1.0;   // exponent on registration PSF/SNR prior weight in M-step
-    double var_emp_beta = 0.5;      // exponent on empirical per-channel inverse-variance ratio in M-step
+    double var_emp_beta = 0.25;     // mild per-channel empirical inverse-variance refinement without double-counting sigma^-2
     double sig_alpha = 0.22;        // signal-proportional seeing tolerance above sky
 };
 
