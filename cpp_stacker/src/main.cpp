@@ -38,6 +38,8 @@ struct CliArgs {
     std::string em_log;
     std::string reg_mode = "stars";
     std::string em_reg_log;
+    double em_max_shift = 512.0;
+    double em_angle_search = 1.5;
     double sim_add_noise = 0.0;
     std::string flat_mode = "none";
     std::string flat_chroma = "coupled";
@@ -68,6 +70,8 @@ void print_usage(std::ostream& os) {
        << "                               (default: automatically select sharpest frame)\n"
        << "  --reg-mode <mode>            Registration mode: stars (default), em-image\n"
        << "  --em-reg-log <file.json>     Write detailed EM registration stats JSON\n"
+       << "  --em-max-shift <px>          Max EM coarse shift search radius (default: 512)\n"
+       << "  --em-angle-search <deg>      Max EM coarse rotation search +/-deg (default: 1.5)\n"
        << "  --sim-add-noise <ADU>        Inject deterministic Gaussian noise (low-SNR benchmark)\n"
        << "  --stack-mode <mode>          Temporal stacking mode: winsorized (default), em\n"
        << "  --em-log <file.json>         Write detailed EM hyperparameters & stats JSON\n"
@@ -115,6 +119,8 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (key == "--out-preview-tif") args.out_preview_tif = next_val();
         else if (key == "--reg-mode") args.reg_mode = next_val();
         else if (key == "--em-reg-log") args.em_reg_log = next_val();
+        else if (key == "--em-max-shift") args.em_max_shift = std::stod(next_val());
+        else if (key == "--em-angle-search") args.em_angle_search = std::stod(next_val());
         else if (key == "--sim-add-noise") args.sim_add_noise = std::stod(next_val());
         else if (key == "--stack-mode") args.stack_mode = next_val();
         else if (key == "--em-log") args.em_log = next_val();
@@ -306,6 +312,8 @@ int main(int argc, char** argv) {
                 vrows[i] = qualities[i].valid_rows;
             }
             astro::EmRegConfig reg_cfg{};
+            reg_cfg.max_shift_px = args.em_max_shift;
+            reg_cfg.angle_search_deg = args.em_angle_search;
             transforms = astro::register_all_frames_em_image(
                 cache, fnames, vrows, ref_idx, reg_cfg, &em_reg_stats
             );

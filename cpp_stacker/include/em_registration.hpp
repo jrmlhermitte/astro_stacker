@@ -19,9 +19,9 @@ struct EmRegConfig {
     int coarse_iters = 4;            // Global leave-one-out FFT Soft-EM iterations
     int fine_iters = 5;              // Full-resolution leave-one-out Gauss-Newton EM iterations
     int fine_stride = 2;             // Pixel stride in Phase B full-res refinement (2 -> ~3M pixels)
-    double angle_search_deg = 0.6;   // Coarse rotation search range [-angle_search_deg, +angle_search_deg]
-    double angle_step_deg = 0.1;     // Coarse rotation grid step in degrees
-    double max_shift_px = 160.0;     // Maximum allowed translation search radius in sensor pixels
+    double angle_search_deg = 1.5;   // Coarse rotation search range [-angle_search_deg, +angle_search_deg]
+    double angle_step_deg = 0.15;    // Coarse rotation grid step in degrees
+    double max_shift_px = 512.0;     // Maximum allowed translation search radius in sensor pixels
     double huber_k = 3.5;            // Huber threshold (in sigma) for Phase B outlier robustness
     bool use_soft_coarse_mstep = true; // Soft-EM posterior shift averaging in Phase A M-step
 };
