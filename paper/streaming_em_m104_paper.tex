@@ -84,13 +84,13 @@ We implement an RAII-managed \code{FrameCache} (\code{cpp\_stacker/include/frame
   arr/.style={-{Stealth[length=2.2mm]},thick,navy}
 ]
   \node[box] (s1) {\textbf{1. Master Dark + Streaming Calibrate/Demosaic} ($\le 4$ threads)\\[-1pt]
-    Load 1 CR2 $\to$ Calibrate $\to$ MHC Demosaic $\to$ \code{rgb\_k.bin} (\textbf{$\sim 0.4\text{\,GB}$ RSS})};
+    Load 1 CR2 $\to$ Calibrate $\to$ MHC Demosaic $\to$ \code{rgb\_k.bin} (\textbf{$\sim 0.4$\,GB RSS})};
   \node[box,below=0.22cm of s1] (s2) {\textbf{2. Streaming EM Registration} (Phase A $4\times$ FFT + Phase B Loop-Flipped)\\[-1pt]
-    Coarse $1024^2$ in RAM ($360\text{\,MB}$); Phase B streams 1 \code{lum\_k.bin} at a time (\textbf{$\sim 0.6\text{\,GB}$ RSS})};
+    Coarse $1024^2$ in RAM (360\,MB); Phase B streams 1 \code{lum\_k.bin} at a time (\textbf{$\sim 0.6$\,GB RSS})};
   \node[box,below=0.22cm of s2] (s3) {\textbf{3. Streaming Synthetic Flat-Field} (\code{--flat-mode full-iter})\\[-1pt]
-    Stream \code{rgb\_k.bin} $\to$ \code{float32} $4\times 4$ grids ($1.6\text{\,GB}$); flat applied on-the-fly};
+    Stream \code{rgb\_k.bin} $\to$ \code{float32} $4\times 4$ grids (1.6\,GB); flat applied on-the-fly};
   \node[box,below=0.22cm of s3] (s4) {\textbf{4. Strip-Streamed EM / Winsorized Integration} ($S=192$ rows)\\[-1pt]
-    \code{seekg}/\code{read} bounding source rows $[r_{\min}, r_{\max})$ + on-the-fly flat div (\textbf{$\le 3.5\text{\,GB}$ RSS})};
+    \code{seekg}/\code{read} bounding source rows $[r_{\min}, r_{\max})$ + on-the-fly flat div (\textbf{$\le 3.5$\,GB RSS})};
   \draw[arr] (s1) -- (s2);
   \draw[arr] (s2) -- (s3);
   \draw[arr] (s3) -- (s4);
@@ -109,7 +109,7 @@ Tested on \code{custer\_m51\_300s}, forcing disk streaming produced $\max|\Delta
 % ============================================================================
 \section{Diagnosing \& Fixing Multi-Modal EM Ghosting}
 % ============================================================================
-In our first 90-frame M104 run (with legacy defaults \code{max\_shift\_px = 160}, \code{angle\_search\_deg = 0.6}), the stacked preview revealed a sharp ghost image of M104 shifted vertically above the primary galaxy. Inspecting the per-frame EM telemetry (\code{nick\_m104\_90\_em\_flat\_reg.json}) exposed a clean bimodal split right at the mid-session calibration gap:
+In our first 90-frame M104 run (with legacy defaults \code{max\_shift\_px = 160}, \code{angle\_search\_deg = 0.6}), the stacked preview revealed a sharp ghost image of M104 shifted vertically above the primary galaxy. Inspecting the per-frame EM telemetry (\code{nick\_m104\_90\_\allowbreak em\_flat\_reg.json}) exposed a clean bimodal split right at the mid-session calibration gap:
 \begin{itemize}
   \item \textbf{Frames 0--59 (\code{IMG\_9594}--\code{9656}):} Steady unguided drift from $dy=+44\text{\,px}$ down to $dy=-164\text{\,px}$ ($\text{NCC}=0.68\text{--}0.75$).
   \item \textbf{Mid-session break:} 20 Darks (\code{IMG\_9657}--\code{9676}) and 20 Bias (\code{IMG\_9677}--\code{9696}) were captured over $\sim 20\text{\,min}$.
@@ -136,13 +136,13 @@ Because the coarse Phase~A $1024\times 1024$ FFT (at $4\times$ binning) already 
     (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(54,-145.4)(59,-164.2)
     (60,60.4)(65,28.8)(70,24.7)(75,1.1)(80,-6.9)(85,-27.0)(89,-34.9)
   };
-  \addlegendentry{Old ($\pm 160\text{\,px}$ cap $\to$ ghost)}
+  \addlegendentry{Old ($\pm 160$\,px cap $\to$ ghost)}
   % Fixed trajectory
   \addplot[tealaccent,thick,mark=*,mark size=1.3pt] coordinates {
     (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(55,-152.7)(59,-164.3)
     (60,-266.0)(64,-291.0)(70,-305.0)(75,-322.0)(80,-338.0)(85,-350.1)(89,-358.9)
   };
-  \addlegendentry{Fixed ($\pm 512\text{\,px}, \pm 2^\circ$, 90/90 lock)}
+  \addlegendentry{Fixed ($\pm 512$\,px, $\pm 2^\circ$, 90/90 lock)}
   % Mid-session break line
   \draw[amberaccent,thick,dotted] (axis cs:59.5,-390) -- (axis cs:59.5,90);
   \node[amberaccent,font=\tiny,anchor=north east,rotate=90] at (axis cs:59,80) {Darks/Bias Break};
