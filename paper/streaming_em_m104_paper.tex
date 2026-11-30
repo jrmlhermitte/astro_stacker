@@ -57,7 +57,7 @@
 % ============================================================================
 Conventional astrophotography stackers---including \code{DeepSkyStacker}, \code{Siril}, \code{PixInsight}, and our own baseline star-triangle pipeline (\code{--reg-mode stars})---rely on detecting isolated, high-SNR stars in every sub-exposure to construct geometric triangle hashes. While fast and sub-pixel accurate on star-rich fields (e.g., M42 or M51), this assumption breaks down on high-galactic-latitude targets such as the Sombrero Galaxy (M104, $b \approx +51^\circ$) captured with short unguided exposures. Indeed, legacy \code{DeepSkyStacker} metadata files accompanying our 2017 M104 dataset (\code{170603-nick}, $90\times 30\text{\,s}$, Canon EOS 700D, ISO 800) reported \code{NrStars = 0}, and our own star detector found only a single star in the sharpest reference frame (\code{IMG\_9605.CR2}), resulting in $0/19$ matched frames.
 
-In prior work (\code{paper/em\_vs\_registration\_paper.pdf}), we introduced a star-free, cryo-EM-style full-image registration solver (\code{--reg-mode em-image}) combined with per-pixel temporal Gaussian-mixture EM stacking (\code{--stack-mode em}). Applying this solver to a 20-frame subset of M104 immediately rescued the dataset ($20/20$ frames locked, $\text{NCC}=0.73\text{--}0.84$, SNR $49.3 \to 122.5$). However, scaling to the full $N=90$ frame archive exposed three real-world engineering challenges:
+In prior work (\code{paper/em\_vs\_\allowbreak registration\_paper.pdf}), we introduced a star-free, cryo-EM-style full-image registration solver (\code{--reg-mode em-image}) combined with per-pixel temporal Gaussian-mixture EM stacking (\code{--stack-mode em}). Applying this solver to a 20-frame subset of M104 immediately rescued the dataset ($20/20$ frames locked, $\text{NCC}=0.73\text{--}0.84$, SNR $49.3 \to 122.5$). However, scaling to the full $N=90$ frame archive exposed three real-world engineering challenges:
 \begin{enumerate}
   \item \textbf{Sensor Generalization:} Supporting both Canon EOS 1100D ($4290\times 2856$) and EOS 700D ($5208\times 3476$) dynamically via \code{LibRaw}, plus optional darkless OB-pedestal calibration for sets lacking matched darks.
   \item \textbf{Memory Scaling:} Holding $90$ demosaiced \code{float32} RGB frames ($19.55\text{\,GB}$) plus $90$ full-resolution luminance proxies ($6.52\text{\,GB}$) exceeded $26\text{\,GB}$ RAM and triggered OOM/swap thrashing inside an $8\text{\,GB}$-class container.
@@ -70,7 +70,7 @@ In prior work (\code{paper/em\_vs\_registration\_paper.pdf}), we introduced a st
 \subsection{Memory Footprint Bottleneck}
 For $N$ frames of active resolution $W\times H$ pixels, an in-RAM pipeline allocates:
 \begin{equation}
-  M_{\text{RAM}} \approx N \cdot W H \cdot \bigl(\underbrace{12\text{\,B}}_{\text{RGB f32}} + \underbrace{4\text{\,B}}_{\text{Lum f32}}\bigr) \approx 26.1\text{\,GB} \quad (N=90).
+  M_{\text{RAM}} \approx N W H \cdot \bigl(\underbrace{12\text{\,B}}_{\text{RGB f32}} + \underbrace{4\text{\,B}}_{\text{Lum f32}}\bigr) \approx 26.1\text{\,GB}.
 \end{equation}
 Even half-precision (\code{fp16}) RGB storage would still require $\sim 10\text{\,GB}$ before scratch buffers. Because modern NVMe storage delivers $2\text{--}3\text{\,GB/s}$ sequential throughput, an out-of-core streaming architecture eliminates the RAM bottleneck with zero numerical quantization loss.
 
@@ -80,7 +80,7 @@ We implement an RAII-managed \code{FrameCache} (\code{cpp\_stacker/include/frame
 \begin{figure}[t]
 \centering
 \begin{tikzpicture}[
-  box/.style={draw=navy,fill=slatebg,rounded corners=3pt,align=center,font=\scriptsize,minimum width=7.4cm,minimum height=0.62cm},
+  box/.style={draw=navy,fill=slatebg,rounded corners=3pt,align=center,font=\scriptsize,text width=0.92\columnwidth,minimum height=0.62cm},
   arr/.style={-{Stealth[length=2.2mm]},thick,navy}
 ]
   \node[box] (s1) {\textbf{1. Master Dark + Streaming Calibrate/Demosaic} ($\le 4$ threads)\\[-1pt]
@@ -122,7 +122,7 @@ Because the coarse Phase~A $1024\times 1024$ FFT (at $4\times$ binning) already 
 \centering
 \begin{tikzpicture}
 \begin{axis}[
-  width=0.96\linewidth,
+  width=0.90\linewidth,
   height=4.3cm,
   xlabel={\scriptsize Frame Index $k$ (0 = \code{IMG\_9594}, 60 = \code{IMG\_9698} post-break, 89 = \code{IMG\_9727})},
   ylabel={\scriptsize Estimated Shift $dy$ (px)},
@@ -136,13 +136,13 @@ Because the coarse Phase~A $1024\times 1024$ FFT (at $4\times$ binning) already 
     (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(54,-145.4)(59,-164.2)
     (60,60.4)(65,28.8)(70,24.7)(75,1.1)(80,-6.9)(85,-27.0)(89,-34.9)
   };
-  \addlegendentry{Old ($\pm 160$\,px cap $\to$ ghost)}
+  \addlegendentry{Old (160 px cap, ghost)}
   % Fixed trajectory
   \addplot[tealaccent,thick,mark=*,mark size=1.3pt] coordinates {
     (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(55,-152.7)(59,-164.3)
     (60,-266.0)(64,-291.0)(70,-305.0)(75,-322.0)(80,-338.0)(85,-350.1)(89,-358.9)
   };
-  \addlegendentry{Fixed ($\pm 512$\,px, $\pm 2^\circ$, 90/90 lock)}
+  \addlegendentry{Fixed (512 px, 2 deg, 90/90 lock)}
   % Mid-session break line
   \draw[amberaccent,thick,dotted] (axis cs:59.5,-390) -- (axis cs:59.5,90);
   \node[amberaccent,font=\tiny,anchor=north east,rotate=90] at (axis cs:59,80) {Darks/Bias Break};
@@ -166,6 +166,7 @@ which resists upward bias from stars and extended galaxy flux. On M104, increasi
 \caption{Quantitative summary across all deep-sky targets in \code{/home/julien/projects/astro\_photos} (interior linear ROI).}
 \label{tab:results}
 \scriptsize
+\resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}llllcccccc@{}}
 \toprule
 \textbf{Target} & \textbf{Camera / Frames} & \textbf{Method} & \textbf{Locked} & \textbf{RMS / $N_{\text{eff}}$} & \textbf{Sky MAD} & \textbf{Peak SNR} & \textbf{Cor/Ctr} & \textbf{Time} \\
@@ -182,7 +183,8 @@ M42 (Custer) & EOS 1100D, $11\times 29\text{\,s}+2\times 59\text{\,s}$ & \code{s
 M42 (Hamptons) & EOS 1100D, $1\times 5\text{\,s}+4\times 15\text{\,s}$ & \code{stars} + \code{winsorized} (OB only) & 5/5 & $0.50\text{--}0.86\text{\,px}$ & 10.63 & 990.9 & 0.248 & 2.2\,s \\
 Wide-Field & EOS 1100D, $3\times 30\text{\,s}$ (Hamptons) & \code{stars} + \code{winsorized} (OB only) & 3/3 & $0.45\text{--}1.07\text{\,px}$ & 126.69 & 28.2 & 0.655 & 1.8\,s \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table*}
 
 \begin{figure*}[t]
