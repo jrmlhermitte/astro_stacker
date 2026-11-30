@@ -29,6 +29,54 @@ def read_f32_rgb_tif(path: str) -> np.ndarray:
     return np.fromfile(path, dtype="<f4", offset=data_off).reshape((h, w, 3))
 
 
+def xcorr_subpixel_shift(src: np.ndarray, ref: np.ndarray) -> tuple[float, float]:
+    """Return (dx, dy) shift of src relative to ref via 2D FFT cross-correlation."""
+    a = src.astype(np.float64) - np.median(src)
+    b = ref.astype(np.float64) - np.median(ref)
+    fa = np.fft.rfft2(a)
+    fb = np.fft.rfft2(b)
+    cc = np.fft.irfft2(fa * np.conj(fb), s=a.shape)
+    iy, ix = np.unravel_index(np.argmax(cc), cc.shape)
+    h, w = a.shape
+    if iy > h // 2:
+        iy -= h
+    if ix > w // 2:
+        ix -= w
+
+    def quad_sub(vm: float, v0: float, vp: float) -> float:
+        d = vm - 2.0 * v0 + vp
+        return 0.5 * (vm - vp) / d if abs(d) > 1e-12 else 0.0
+
+    dy = iy + quad_sub(cc[(iy - 1) % h, ix % w], cc[iy % h, ix % w], cc[(iy + 1) % h, ix % w])
+    dx = ix + quad_sub(cc[iy % h, (ix - 1) % w], cc[iy % h, ix % w], cc[iy % h, (ix + 1) % w])
+    return float(dx), float(dy)
+
+
+def shift_channel_bilinear(ch: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    """Shift 2D float32 channel by (-dx, -dy) to align it onto the reference channel."""
+    h, w = ch.shape
+    # Using PIL bicubic affine transform on float32 image ('F' mode) for fast, high-quality sub-pixel shift
+    im = Image.fromarray(ch.astype(np.float32), mode="F")
+    shifted = im.transform((w, h), Image.Transform.AFFINE, (1.0, 0.0, dx, 0.0, 1.0, dy), resample=Image.Resampling.BICUBIC)
+    return np.asarray(shifted, dtype=np.float32)
+
+
+def align_rgb_dispersion(rgb: np.ndarray, cx: int, cy: int) -> tuple[np.ndarray, tuple[float, float], tuple[float, float]]:
+    """Correct atmospheric dispersion by sub-pixel aligning R and B channels to G."""
+    h, w, _ = rgb.shape
+    y0 = max(64, min(h - 576, cy - 256))
+    x0 = max(64, min(w - 576, cx - 256))
+    patch = rgb[y0 : y0 + 512, x0 : x0 + 512, :]
+    r_dx, r_dy = xcorr_subpixel_shift(patch[:, :, 0], patch[:, :, 1])
+    b_dx, b_dy = xcorr_subpixel_shift(patch[:, :, 2], patch[:, :, 1])
+    out = rgb.copy()
+    if abs(r_dx) > 0.05 or abs(r_dy) > 0.05:
+        out[:, :, 0] = shift_channel_bilinear(rgb[:, :, 0], r_dx, r_dy)
+    if abs(b_dx) > 0.05 or abs(b_dy) > 0.05:
+        out[:, :, 2] = shift_channel_bilinear(rgb[:, :, 2], b_dx, b_dy)
+    return out, (r_dx, r_dy), (b_dx, b_dy)
+
+
 def natural_stretch_u8(
     rgb: np.ndarray,
     black_sigma: float = -1.2,
@@ -125,9 +173,16 @@ def main() -> None:
     ap.add_argument("--scnr", type=float, default=0.70)
     ap.add_argument("--sat", type=float, default=1.15)
     ap.add_argument("--gamma", type=float, default=0.92)
+    ap.add_argument("--align-rgb", action="store_true", help="Align R and B channels to G to correct atmospheric dispersion")
     args = ap.parse_args()
 
     rgb = read_f32_rgb_tif(args.in_tif)
+    if args.align_rgb:
+        h, w, _ = rgb.shape
+        cx_a = args.crop_cx if args.crop_cx > 0 else w // 2
+        cy_a = args.crop_cy if args.crop_cy > 0 else h // 2
+        rgb, (r_dx, r_dy), (b_dx, b_dy) = align_rgb_dispersion(rgb, cx_a, cy_a)
+        print(f"  RGB dispersion aligned: R->G ({r_dx:+.2f}, {r_dy:+.2f}) px, B->G ({b_dx:+.2f}, {b_dy:+.2f}) px")
     u8, wb = natural_stretch_u8(
         rgb,
         asinh_q=args.asinh_q,
