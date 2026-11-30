@@ -15,6 +15,7 @@ BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/astro_stacker
 
 SRCS := \
+	src/frame_cache.cpp \
 	src/raw_loader.cpp \
 	src/calibration.cpp \
 	src/demosaic.cpp \

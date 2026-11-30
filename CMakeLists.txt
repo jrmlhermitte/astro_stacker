@@ -12,6 +12,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBRAW REQUIRED IMPORTED_TARGET libraw_r)
 
 add_executable(astro_stacker
+    cpp_stacker/src/frame_cache.cpp
     cpp_stacker/src/raw_loader.cpp
     cpp_stacker/src/calibration.cpp
     cpp_stacker/src/demosaic.cpp

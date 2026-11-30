@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <omp.h>
 #include <stdexcept>
 #include <vector>
 
@@ -128,20 +129,47 @@ inline double sample_grid_bilinear(const std::vector<double>& g, double gx, doub
            fy * ((1.0 - fx) * v01 + fx * v11);
 }
 
+// Bilinear sampling on (GH x GW) float grid at fractional grid coords (gx, gy)
+double sample_grid_bilinear(const std::vector<float>& g, double gx, double gy) {
+    const double cx = std::clamp(gx, 0.0, static_cast<double>(GW - 1));
+    const double cy = std::clamp(gy, 0.0, static_cast<double>(GH - 1));
+    const int x0 = static_cast<int>(std::floor(cx));
+    const int y0 = static_cast<int>(std::floor(cy));
+    const int x1 = std::min(x0 + 1, GW - 1);
+    const int y1 = std::min(y0 + 1, GH - 1);
+    const double fx = cx - x0;
+    const double fy = cy - y0;
+    const double v00 = g[static_cast<size_t>(y0) * GW + x0];
+    const double v10 = g[static_cast<size_t>(y0) * GW + x1];
+    const double v01 = g[static_cast<size_t>(y1) * GW + x0];
+    const double v11 = g[static_cast<size_t>(y1) * GW + x1];
+    return (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) +
+           fy * ((1.0 - fx) * v01 + fx * v11);
+}
+
 // Compute per-frame, per-channel sky medians and 4x4 normalized grids (4 channels: R, G, B, L)
 void build_frame_grids(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     const std::vector<FrameTransform>& transforms,
-    std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     std::vector<int>& valid_grid_rows
 ) {
-    const int n_frames = static_cast<int>(rgb_frames.size());
+    const int n_frames = cache.num_frames();
     frame_grids.resize(n_frames);
     valid_grid_rows.resize(n_frames, GH);
 
-    #pragma omp parallel for schedule(dynamic, 1)
+    const int stream_threads = cache.is_disk_backed()
+        ? std::min(omp_get_max_threads(), 4)
+        : omp_get_max_threads();
+
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
     for (int f = 0; f < n_frames; ++f) {
-        const float* src = rgb_frames[f].data();
+        std::vector<float> rgb_buf;
+        const float* src = cache.rgb_data_if_in_ram(f);
+        if (!src) {
+            cache.load_rgb(f, rgb_buf);
+            src = rgb_buf.data();
+        }
         const int vrows = std::clamp(transforms[f].valid_rows, 0, ACTIVE_H);
         valid_grid_rows[f] = vrows / BLK;
 
@@ -166,7 +194,7 @@ void build_frame_grids(
         }
 
         for (int ch = 0; ch < 4; ++ch) {
-            frame_grids[f][ch].assign(GPIX, 1.0);
+            frame_grids[f][ch].assign(GPIX, 1.0f);
         }
 
         double blk_buf[4][BLK * BLK];
@@ -191,7 +219,7 @@ void build_frame_grids(
                 const size_t gidx = static_cast<size_t>(gr) * GW + gc;
                 for (int ch = 0; ch < 4; ++ch) {
                     // 40th percentile suppresses compact star cores inside 4x4 cell
-                    frame_grids[f][ch][gidx] = percentile_small_d(blk_buf[ch], cnt, 0.40) / med_ch[ch];
+                    frame_grids[f][ch][gidx] = static_cast<float>(percentile_small_d(blk_buf[ch], cnt, 0.40) / med_ch[ch]);
                 }
             }
         }
@@ -200,7 +228,7 @@ void build_frame_grids(
 
 // Compute sensor-space temporal lower-clipped mean across all frames for a single channel
 std::vector<double> compute_sensor_space_median(
-    const std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    const std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     const std::vector<int>& valid_grid_rows,
     int ch
 ) {
@@ -308,7 +336,7 @@ std::vector<double> extract_mote_field_from_grid(
 // Iterative alternating sky-model division to isolate true sensor-locked dust motes
 // while identically cancelling stars, M57, and M31's core & dust lanes.
 std::vector<double> refine_motes_iterative_sky(
-    const std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    const std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     const std::vector<int>& valid_grid_rows,
     const std::vector<FrameTransform>& transforms,
     const std::vector<double>& v_init,
@@ -586,7 +614,7 @@ FlatChromaMode parse_flat_chroma_mode(const std::string& s) {
 }
 
 std::vector<float> estimate_synthetic_flat(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     const std::vector<FrameTransform>& transforms,
     const FlatFieldConfig& cfg,
     FlatFieldStats& stats_out
@@ -600,9 +628,9 @@ std::vector<float> estimate_synthetic_flat(
     const bool use_iter = (cfg.mode == FlatMode::MotesIter || cfg.mode == FlatMode::FullIter);
     const bool use_vig = (cfg.mode == FlatMode::FullSelf || cfg.mode == FlatMode::FullIter);
 
-    std::vector<std::array<std::vector<double>, 4>> frame_grids;
+    std::vector<std::array<std::vector<float>, 4>> frame_grids;
     std::vector<int> valid_grid_rows;
-    build_frame_grids(rgb_frames, transforms, frame_grids, valid_grid_rows);
+    build_frame_grids(cache, transforms, frame_grids, valid_grid_rows);
 
     // Pass 1: Fit initial smooth radial vignetting V_vig0 on each channel so dust-mote
     // band-pass extraction has zero concave-downward vignetting curvature or border bias.
@@ -622,7 +650,7 @@ std::vector<float> estimate_synthetic_flat(
         std::vector<double> vm_l = extract_mote_field_from_grid(sens_l_detrend, cfg);
         if (use_iter) {
             // Detrend per-frame luminance grids by vig_l0 for exact moving-sky cancellation
-            std::vector<std::array<std::vector<double>, 4>> fg_det = frame_grids;
+            std::vector<std::array<std::vector<float>, 4>> fg_det = frame_grids;
             for (auto& fg : fg_det) {
                 for (size_t i = 0; i < GPIX; ++i) {
                     fg[3][i] /= std::max(0.25, vig_l0[i]);
@@ -645,7 +673,7 @@ std::vector<float> estimate_synthetic_flat(
 
             v_motes_ch[ch] = extract_mote_field_from_grid(sens_c_detrend, cfg);
             if (use_iter) {
-                std::vector<std::array<std::vector<double>, 4>> fg_det = frame_grids;
+                std::vector<std::array<std::vector<float>, 4>> fg_det = frame_grids;
                 for (auto& fg : fg_det) {
                     for (size_t i = 0; i < GPIX; ++i) {
                         fg[ch][i] /= std::max(0.25, vig_c0[i]);

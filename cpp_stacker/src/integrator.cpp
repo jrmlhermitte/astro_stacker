@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <omp.h>
 #include <stdexcept>
 #include <vector>
 
@@ -54,13 +55,56 @@ inline int clamp_coord(int v, int limit) {
     return v;
 }
 
+inline void apply_flat_rows_inplace(
+    std::vector<float>& buf,
+    int r_start,
+    int r_end,
+    const std::vector<float>* flat_rgb
+) {
+    if (!flat_rgb || flat_rgb->empty()) return;
+    const size_t row_floats = static_cast<size_t>(ACTIVE_W) * 3;
+    const size_t n_floats = static_cast<size_t>(r_end - r_start) * row_floats;
+    const float* fptr = flat_rgb->data() + static_cast<size_t>(r_start) * row_floats;
+    float* dst = buf.data();
+    for (size_t i = 0; i < n_floats; ++i) {
+        const float fv = (fptr[i] > 0.25f) ? fptr[i] : 0.25f;
+        dst[i] /= fv;
+    }
+}
+
+inline void compute_strip_source_rows(
+    const FrameTransform& tr,
+    int r_out0,
+    int r_out1,
+    double cx_center,
+    double cy_center,
+    int& r_start_out,
+    int& r_end_out
+) {
+    const double xs[2] = {0.0 - cx_center, static_cast<double>(ACTIVE_W - 1) - cx_center};
+    const double ys[2] = {static_cast<double>(r_out0) - cy_center, static_cast<double>(r_out1 - 1) - cy_center};
+    double fy_min = 1e9;
+    double fy_max = -1e9;
+    for (int iy = 0; iy < 2; ++iy) {
+        for (int ix = 0; ix < 2; ++ix) {
+            const double fy = cy_center + (tr.m10 * xs[ix] + tr.m11 * ys[iy] + tr.ty);
+            if (fy < fy_min) fy_min = fy;
+            if (fy > fy_max) fy_max = fy;
+        }
+    }
+    r_start_out = std::clamp(static_cast<int>(std::floor(fy_min)) - 4, 0, ACTIVE_H - 1);
+    r_end_out = std::clamp(static_cast<int>(std::ceil(fy_max)) + 5, r_start_out + 1, ACTIVE_H);
+}
+
 inline void sample_rgb_lanczos3_2d(
     const float* src_rgb,
     double fx,
     double fy,
     double& out_r,
     double& out_g,
-    double& out_b
+    double& out_b,
+    int r_start = 0,
+    int strip_h = ACTIVE_H
 ) {
     const int ix0 = static_cast<int>(std::floor(fx));
     const int iy0 = static_cast<int>(std::floor(fy));
@@ -69,7 +113,7 @@ inline void sample_rgb_lanczos3_2d(
 
     if (std::abs(dx_frac) < 1e-9 && std::abs(dy_frac) < 1e-9) {
         const int sc = clamp_coord(ix0, ACTIVE_W);
-        const int sr = clamp_coord(iy0, ACTIVE_H);
+        const int sr = std::clamp(clamp_coord(iy0, ACTIVE_H) - r_start, 0, strip_h - 1);
         const float* p = src_rgb + (static_cast<size_t>(sr) * ACTIVE_W + sc) * 3;
         out_r = p[0];
         out_g = p[1];
@@ -106,7 +150,7 @@ inline void sample_rgb_lanczos3_2d(
     double acc_b = 0.0;
 
     for (int ky = 0; ky < 6; ++ky) {
-        const int sr = clamp_coord(iy0 + ky - 2, ACTIVE_H);
+        const int sr = std::clamp(clamp_coord(iy0 + ky - 2, ACTIVE_H) - r_start, 0, strip_h - 1);
         const float* row_ptr = src_rgb + static_cast<size_t>(sr) * ACTIVE_W * 3;
         double row_r = 0.0;
         double row_g = 0.0;
@@ -422,13 +466,14 @@ inline double em_pixel_combine(
 }
 
 std::vector<float> integrate_frames_em(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     std::vector<FrameTransform>& transforms,
     const std::vector<int>& active_indices,
     const std::vector<SkyDiffPlane>& sky_planes,
     const double ref_sky_med[3],
     const EmConfig& cfg,
-    EmStats* em_stats_out
+    EmStats* em_stats_out,
+    const std::vector<float>* flat_rgb
 ) {
     const int n_act = static_cast<int>(active_indices.size());
     const double cx_center = (ACTIVE_W - 1) * 0.5;
@@ -462,21 +507,36 @@ std::vector<float> integrate_frames_em(
     }
     std::vector<uint8_t> samp_valid(n_samp * static_cast<size_t>(n_act), 0);
 
-    #pragma omp parallel for schedule(static)
-    for (size_t ir = 0; ir < n_sr; ++ir) {
-        const int r = sample_rows[ir];
-        const double ry = static_cast<double>(r) - cy_center;
-        const double ny = ry * inv_h_norm;
-        for (size_t ic = 0; ic < n_sc; ++ic) {
-            const int c = sample_cols[ic];
-            const double rx = static_cast<double>(c) - cx_center;
-            const double nx = rx * inv_w_norm;
-            const size_t p = ir * n_sc + ic;
-            const size_t base = p * static_cast<size_t>(n_act);
+    // Stream one frame at a time to populate strided EM sample buffer (avoids holding all RGB frames in RAM)
+    std::vector<float> frame_buf;
+    for (int k = 0; k < n_act; ++k) {
+        const int f = active_indices[k];
+        const auto& tr = transforms[f];
+        const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
+        const auto& sp = sky_planes[f];
 
-            for (int k = 0; k < n_act; ++k) {
-                const int f = active_indices[k];
-                const auto& tr = transforms[f];
+        const float* src_ptr = nullptr;
+        if (!flat_rgb || flat_rgb->empty()) {
+            src_ptr = cache.rgb_data_if_in_ram(f);
+        }
+        if (!src_ptr) {
+            cache.load_rgb(f, frame_buf);
+            apply_flat_rows_inplace(frame_buf, 0, ACTIVE_H, flat_rgb);
+            src_ptr = frame_buf.data();
+        }
+
+        #pragma omp parallel for schedule(static)
+        for (size_t ir = 0; ir < n_sr; ++ir) {
+            const int r = sample_rows[ir];
+            const double ry = static_cast<double>(r) - cy_center;
+            const double ny = ry * inv_h_norm;
+            for (size_t ic = 0; ic < n_sc; ++ic) {
+                const int c = sample_cols[ic];
+                const double rx = static_cast<double>(c) - cx_center;
+                const double nx = rx * inv_w_norm;
+                const size_t p = ir * n_sc + ic;
+                const size_t base = p * static_cast<size_t>(n_act);
+
                 const double fx = cx_center + (tr.m00 * rx + tr.m01 * ry + tr.tx);
                 const double fy = cy_center + (tr.m10 * rx + tr.m11 * ry + tr.ty);
                 if (fx < 4.0 || fx >= ACTIVE_W - 4.0 || fy < 4.0 || fy >= static_cast<double>(tr.valid_rows - 4)) {
@@ -484,9 +544,7 @@ std::vector<float> integrate_frames_em(
                     continue;
                 }
                 double sr = 0.0, sg = 0.0, sb = 0.0;
-                sample_rgb_lanczos3_2d(rgb_frames[f].data(), fx, fy, sr, sg, sb);
-                const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
-                const auto& sp = sky_planes[f];
+                sample_rgb_lanczos3_2d(src_ptr, fx, fy, sr, sg, sb);
                 samp_vals[0][base + k] = static_cast<float>(sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny));
                 samp_vals[1][base + k] = static_cast<float>(sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny));
                 samp_vals[2][base + k] = static_cast<float>(sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny));
@@ -494,6 +552,8 @@ std::vector<float> integrate_frames_em(
             }
         }
     }
+    frame_buf.clear();
+    frame_buf.shrink_to_fit();
 
     // Initialize mu(p, ch) with temporal median, and initialize sigma_{k,c}^2 from sky MAD
     std::vector<double> mu_samp[3];
@@ -755,99 +815,131 @@ std::vector<float> integrate_frames_em(
     samp_valid.clear();
     samp_valid.shrink_to_fit();
 
-    // Stage 2: Full-resolution per-pixel EM mixture integration
+    // Stage 2: Full-resolution per-pixel EM mixture integration (strip-streamed for bounded RAM)
     std::vector<float> stack_out(ACTIVE_PIXELS * 3, 0.0f);
     double full_resp_sum[3] = {0.0, 0.0, 0.0};
     double full_out_sum[3] = {0.0, 0.0, 0.0};
     double full_pix_frames = 0.0;
     double full_pix_count = 0.0;
 
-    #pragma omp parallel
-    {
-        double loc_resp[3] = {0.0, 0.0, 0.0};
-        double loc_out[3] = {0.0, 0.0, 0.0};
-        double loc_pf = 0.0;
-        double loc_pc = 0.0;
+    const bool need_strips = cache.is_disk_backed() || (flat_rgb && !flat_rgb->empty());
+    const int STRIP_H = need_strips ? 192 : ACTIVE_H;
+    std::vector<std::vector<float>> strip_bufs(n_act);
+    std::vector<const float*> strip_ptrs(n_act, nullptr);
+    std::vector<int> strip_r0(n_act, 0);
+    std::vector<int> strip_h(n_act, ACTIVE_H);
 
-        double vals_r[MAX_STACK_FRAMES];
-        double vals_g[MAX_STACK_FRAMES];
-        double vals_b[MAX_STACK_FRAMES];
-        double var_r[MAX_STACK_FRAMES];
-        double var_g[MAX_STACK_FRAMES];
-        double var_b[MAX_STACK_FRAMES];
-        double fw_r[MAX_STACK_FRAMES];
-        double fw_g[MAX_STACK_FRAMES];
-        double fw_b[MAX_STACK_FRAMES];
+    for (int r_out0 = 0; r_out0 < ACTIVE_H; r_out0 += STRIP_H) {
+        const int r_out1 = std::min(ACTIVE_H, r_out0 + STRIP_H);
 
-        #pragma omp for schedule(static)
-        for (int r = 0; r < ACTIVE_H; ++r) {
-            const double ry = static_cast<double>(r) - cy_center;
-            const double ny = ry * inv_h_norm;
-            float* dst_row = stack_out.data() + static_cast<size_t>(r) * ACTIVE_W * 3;
-
-            for (int c = 0; c < ACTIVE_W; ++c) {
-                const double rx = static_cast<double>(c) - cx_center;
-                const double nx = rx * inv_w_norm;
-
-                int m = 0;
-                for (int k = 0; k < n_act; ++k) {
-                    const int f = active_indices[k];
-                    const auto& tr = transforms[f];
-                    const double fx = cx_center + (tr.m00 * rx + tr.m01 * ry + tr.tx);
-                    const double fy = cy_center + (tr.m10 * rx + tr.m11 * ry + tr.ty);
-                    if (fy >= static_cast<double>(tr.valid_rows - 4)) {
-                        continue;
-                    }
-
-                    double sr = 0.0, sg = 0.0, sb = 0.0;
-                    sample_rgb_lanczos3_2d(rgb_frames[f].data(), fx, fy, sr, sg, sb);
-
-                    const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
-                    const auto& sp = sky_planes[f];
-                    vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny) - sky_off[0][k];
-                    vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny) - sky_off[1][k];
-                    vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny) - sky_off[2][k];
-                    var_r[m] = sigma2[0][k];
-                    var_g[m] = sigma2[1][k];
-                    var_b[m] = sigma2[2][k];
-                    fw_r[m] = w_frame[0][k];
-                    fw_g[m] = w_frame[1][k];
-                    fw_b[m] = w_frame[2][k];
-                    ++m;
-                }
-
-                if (m > 0) {
-                    double mr0 = 1.0, mr1 = 1.0, mr2 = 1.0;
-                    double oc0 = 0.0, oc1 = 0.0, oc2 = 0.0;
-                    dst_row[3 * c + 0] = static_cast<float>(em_pixel_combine(
-                        vals_r, var_r, fw_r, m, pi_ch[0], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[0], cfg.pixel_iters, mr0, oc0
-                    ));
-                    dst_row[3 * c + 1] = static_cast<float>(em_pixel_combine(
-                        vals_g, var_g, fw_g, m, pi_ch[1], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[1], cfg.pixel_iters, mr1, oc1
-                    ));
-                    dst_row[3 * c + 2] = static_cast<float>(em_pixel_combine(
-                        vals_b, var_b, fw_b, m, pi_ch[2], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[2], cfg.pixel_iters, mr2, oc2
-                    ));
-                    loc_resp[0] += mr0;
-                    loc_resp[1] += mr1;
-                    loc_resp[2] += mr2;
-                    loc_out[0] += oc0;
-                    loc_out[1] += oc1;
-                    loc_out[2] += oc2;
-                    loc_pf += static_cast<double>(m);
-                    loc_pc += 1.0;
-                }
+        if (need_strips) {
+            const int io_threads = std::min(omp_get_max_threads(), 4);
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(io_threads)
+            for (int k = 0; k < n_act; ++k) {
+                const int f = active_indices[k];
+                int rs = 0, re = ACTIVE_H;
+                compute_strip_source_rows(transforms[f], r_out0, r_out1, cx_center, cy_center, rs, re);
+                cache.load_rgb_rows(f, rs, re, strip_bufs[k]);
+                apply_flat_rows_inplace(strip_bufs[k], rs, re, flat_rgb);
+                strip_ptrs[k] = strip_bufs[k].data();
+                strip_r0[k] = rs;
+                strip_h[k] = re - rs;
+            }
+        } else {
+            for (int k = 0; k < n_act; ++k) {
+                strip_ptrs[k] = cache.rgb_data_if_in_ram(active_indices[k]);
+                strip_r0[k] = 0;
+                strip_h[k] = ACTIVE_H;
             }
         }
 
-        #pragma omp critical
+        #pragma omp parallel
         {
-            for (int ch = 0; ch < 3; ++ch) {
-                full_resp_sum[ch] += loc_resp[ch];
-                full_out_sum[ch] += loc_out[ch];
+            double loc_resp[3] = {0.0, 0.0, 0.0};
+            double loc_out[3] = {0.0, 0.0, 0.0};
+            double loc_pf = 0.0;
+            double loc_pc = 0.0;
+
+            double vals_r[MAX_STACK_FRAMES];
+            double vals_g[MAX_STACK_FRAMES];
+            double vals_b[MAX_STACK_FRAMES];
+            double var_r[MAX_STACK_FRAMES];
+            double var_g[MAX_STACK_FRAMES];
+            double var_b[MAX_STACK_FRAMES];
+            double fw_r[MAX_STACK_FRAMES];
+            double fw_g[MAX_STACK_FRAMES];
+            double fw_b[MAX_STACK_FRAMES];
+
+            #pragma omp for schedule(static)
+            for (int r = r_out0; r < r_out1; ++r) {
+                const double ry = static_cast<double>(r) - cy_center;
+                const double ny = ry * inv_h_norm;
+                float* dst_row = stack_out.data() + static_cast<size_t>(r) * ACTIVE_W * 3;
+
+                for (int c = 0; c < ACTIVE_W; ++c) {
+                    const double rx = static_cast<double>(c) - cx_center;
+                    const double nx = rx * inv_w_norm;
+
+                    int m = 0;
+                    for (int k = 0; k < n_act; ++k) {
+                        const int f = active_indices[k];
+                        const auto& tr = transforms[f];
+                        const double fx = cx_center + (tr.m00 * rx + tr.m01 * ry + tr.tx);
+                        const double fy = cy_center + (tr.m10 * rx + tr.m11 * ry + tr.ty);
+                        if (fy >= static_cast<double>(tr.valid_rows - 4)) {
+                            continue;
+                        }
+
+                        double sr = 0.0, sg = 0.0, sb = 0.0;
+                        sample_rgb_lanczos3_2d(strip_ptrs[k], fx, fy, sr, sg, sb, strip_r0[k], strip_h[k]);
+
+                        const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
+                        const auto& sp = sky_planes[f];
+                        vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny) - sky_off[0][k];
+                        vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny) - sky_off[1][k];
+                        vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny) - sky_off[2][k];
+                        var_r[m] = sigma2[0][k];
+                        var_g[m] = sigma2[1][k];
+                        var_b[m] = sigma2[2][k];
+                        fw_r[m] = w_frame[0][k];
+                        fw_g[m] = w_frame[1][k];
+                        fw_b[m] = w_frame[2][k];
+                        ++m;
+                    }
+
+                    if (m > 0) {
+                        double mr0 = 1.0, mr1 = 1.0, mr2 = 1.0;
+                        double oc0 = 0.0, oc1 = 0.0, oc2 = 0.0;
+                        dst_row[3 * c + 0] = static_cast<float>(em_pixel_combine(
+                            vals_r, var_r, fw_r, m, pi_ch[0], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[0], cfg.pixel_iters, mr0, oc0
+                        ));
+                        dst_row[3 * c + 1] = static_cast<float>(em_pixel_combine(
+                            vals_g, var_g, fw_g, m, pi_ch[1], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[1], cfg.pixel_iters, mr1, oc1
+                        ));
+                        dst_row[3 * c + 2] = static_cast<float>(em_pixel_combine(
+                            vals_b, var_b, fw_b, m, pi_ch[2], cfg.outlier_scale, cfg.sig_alpha, ref_sky_med[2], cfg.pixel_iters, mr2, oc2
+                        ));
+                        loc_resp[0] += mr0;
+                        loc_resp[1] += mr1;
+                        loc_resp[2] += mr2;
+                        loc_out[0] += oc0;
+                        loc_out[1] += oc1;
+                        loc_out[2] += oc2;
+                        loc_pf += static_cast<double>(m);
+                        loc_pc += 1.0;
+                    }
+                }
             }
-            full_pix_frames += loc_pf;
-            full_pix_count += loc_pc;
+
+            #pragma omp critical
+            {
+                for (int ch = 0; ch < 3; ++ch) {
+                    full_resp_sum[ch] += loc_resp[ch];
+                    full_out_sum[ch] += loc_out[ch];
+                }
+                full_pix_frames += loc_pf;
+                full_pix_count += loc_pc;
+            }
         }
     }
 
@@ -888,13 +980,14 @@ std::vector<float> integrate_frames_em(
 } // namespace
 
 std::vector<float> integrate_frames(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     std::vector<FrameTransform>& transforms,
     StackMode mode,
     const EmConfig& em_cfg,
-    EmStats* em_stats_out
+    EmStats* em_stats_out,
+    const std::vector<float>* flat_rgb
 ) {
-    const int n_frames = static_cast<int>(rgb_frames.size());
+    const int n_frames = cache.num_frames();
     if (n_frames == 0 || static_cast<int>(transforms.size()) != n_frames) {
         throw std::runtime_error("Invalid frame/transform count in integrate_frames");
     }
@@ -920,6 +1013,18 @@ std::vector<float> integrate_frames(
         );
     }
 
+    // Load reference RGB (applying flat_rgb if provided) for sky median & differential sky plane fitting
+    std::vector<float> ref_buf;
+    const float* ref_ptr = nullptr;
+    if (!flat_rgb || flat_rgb->empty()) {
+        ref_ptr = cache.rgb_data_if_in_ram(ref_idx);
+    }
+    if (!ref_ptr) {
+        cache.load_rgb(ref_idx, ref_buf);
+        apply_flat_rows_inplace(ref_buf, 0, ACTIVE_H, flat_rgb);
+        ref_ptr = ref_buf.data();
+    }
+
     // Estimate per-channel reference sky median on interior strided grid for PSF-tolerance floor
     double ref_sky_med[3] = {0.0, 0.0, 0.0};
     for (int ch = 0; ch < 3; ++ch) {
@@ -927,7 +1032,7 @@ std::vector<float> integrate_frames(
         samp.reserve(((ACTIVE_H - 2 * ROI_MARGIN) / 12) * ((ACTIVE_W - 2 * ROI_MARGIN) / 12));
         for (int r = ROI_MARGIN; r < ACTIVE_H - ROI_MARGIN; r += 12) {
             for (int c = ROI_MARGIN; c < ACTIVE_W - ROI_MARGIN; c += 12) {
-                samp.push_back(static_cast<double>(rgb_frames[ref_idx][(static_cast<size_t>(r) * ACTIVE_W + c) * 3 + ch]));
+                samp.push_back(static_cast<double>(ref_ptr[(static_cast<size_t>(r) * ACTIVE_W + c) * 3 + ch]));
             }
         }
         const size_t mid = samp.size() / 2;
@@ -937,20 +1042,36 @@ std::vector<float> integrate_frames(
 
     (void)get_lanczos3_lut();
 
+    const int stream_threads = cache.is_disk_backed()
+        ? std::min(omp_get_max_threads(), 4)
+        : omp_get_max_threads();
+
     std::vector<SkyDiffPlane> sky_planes(n_frames);
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
     for (int k = 0; k < n_act; ++k) {
         const int f = active_indices[k];
-        sky_planes[f] = fit_frame_sky_diff_plane(
-            rgb_frames[f].data(),
-            rgb_frames[ref_idx].data(),
-            transforms[f]
-        );
+        std::vector<float> f_buf;
+        const float* f_ptr = nullptr;
+        if (f == ref_idx) {
+            f_ptr = ref_ptr;
+        } else {
+            if (!flat_rgb || flat_rgb->empty()) {
+                f_ptr = cache.rgb_data_if_in_ram(f);
+            }
+            if (!f_ptr) {
+                cache.load_rgb(f, f_buf);
+                apply_flat_rows_inplace(f_buf, 0, ACTIVE_H, flat_rgb);
+                f_ptr = f_buf.data();
+            }
+        }
+        sky_planes[f] = fit_frame_sky_diff_plane(f_ptr, ref_ptr, transforms[f]);
     }
+    ref_buf.clear();
+    ref_buf.shrink_to_fit();
 
     if (mode == StackMode::EM) {
         return integrate_frames_em(
-            rgb_frames, transforms, active_indices, sky_planes, ref_sky_med, em_cfg, em_stats_out
+            cache, transforms, active_indices, sky_planes, ref_sky_med, em_cfg, em_stats_out, flat_rgb
         );
     }
 
@@ -960,51 +1081,83 @@ std::vector<float> integrate_frames(
     const double inv_w_norm = 1.0 / static_cast<double>(ACTIVE_W);
     const double inv_h_norm = 1.0 / static_cast<double>(ACTIVE_H);
 
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < ACTIVE_H; ++r) {
-        const double ry = static_cast<double>(r) - cy_center;
-        const double ny = ry * inv_h_norm;
-        float* dst_row = stack_out.data() + static_cast<size_t>(r) * ACTIVE_W * 3;
+    const bool need_strips = cache.is_disk_backed() || (flat_rgb && !flat_rgb->empty());
+    const int STRIP_H = need_strips ? 192 : ACTIVE_H;
+    std::vector<std::vector<float>> strip_bufs(n_act);
+    std::vector<const float*> strip_ptrs(n_act, nullptr);
+    std::vector<int> strip_r0(n_act, 0);
+    std::vector<int> strip_h(n_act, ACTIVE_H);
 
-        double vals_r[MAX_STACK_FRAMES];
-        double vals_g[MAX_STACK_FRAMES];
-        double vals_b[MAX_STACK_FRAMES];
-        double pix_w[MAX_STACK_FRAMES];
+    for (int r_out0 = 0; r_out0 < ACTIVE_H; r_out0 += STRIP_H) {
+        const int r_out1 = std::min(ACTIVE_H, r_out0 + STRIP_H);
 
-        for (int c = 0; c < ACTIVE_W; ++c) {
-            const double rx = static_cast<double>(c) - cx_center;
-            const double nx = rx * inv_w_norm;
-
-            int m = 0;
-            double w_tot = 0.0;
+        if (need_strips) {
+            const int io_threads = std::min(omp_get_max_threads(), 4);
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(io_threads)
             for (int k = 0; k < n_act; ++k) {
                 const int f = active_indices[k];
-                const auto& tr = transforms[f];
-                const double fx = cx_center + (tr.m00 * rx + tr.m01 * ry + tr.tx);
-                const double fy = cy_center + (tr.m10 * rx + tr.m11 * ry + tr.ty);
-                if (fy >= static_cast<double>(tr.valid_rows - 4)) {
-                    continue;
+                int rs = 0, re = ACTIVE_H;
+                compute_strip_source_rows(transforms[f], r_out0, r_out1, cx_center, cy_center, rs, re);
+                cache.load_rgb_rows(f, rs, re, strip_bufs[k]);
+                apply_flat_rows_inplace(strip_bufs[k], rs, re, flat_rgb);
+                strip_ptrs[k] = strip_bufs[k].data();
+                strip_r0[k] = rs;
+                strip_h[k] = re - rs;
+            }
+        } else {
+            for (int k = 0; k < n_act; ++k) {
+                strip_ptrs[k] = cache.rgb_data_if_in_ram(active_indices[k]);
+                strip_r0[k] = 0;
+                strip_h[k] = ACTIVE_H;
+            }
+        }
+
+        #pragma omp parallel for schedule(static)
+        for (int r = r_out0; r < r_out1; ++r) {
+            const double ry = static_cast<double>(r) - cy_center;
+            const double ny = ry * inv_h_norm;
+            float* dst_row = stack_out.data() + static_cast<size_t>(r) * ACTIVE_W * 3;
+
+            double vals_r[MAX_STACK_FRAMES];
+            double vals_g[MAX_STACK_FRAMES];
+            double vals_b[MAX_STACK_FRAMES];
+            double pix_w[MAX_STACK_FRAMES];
+
+            for (int c = 0; c < ACTIVE_W; ++c) {
+                const double rx = static_cast<double>(c) - cx_center;
+                const double nx = rx * inv_w_norm;
+
+                int m = 0;
+                double w_tot = 0.0;
+                for (int k = 0; k < n_act; ++k) {
+                    const int f = active_indices[k];
+                    const auto& tr = transforms[f];
+                    const double fx = cx_center + (tr.m00 * rx + tr.m01 * ry + tr.tx);
+                    const double fy = cy_center + (tr.m10 * rx + tr.m11 * ry + tr.ty);
+                    if (fy >= static_cast<double>(tr.valid_rows - 4)) {
+                        continue;
+                    }
+
+                    double sr = 0.0, sg = 0.0, sb = 0.0;
+                    sample_rgb_lanczos3_2d(strip_ptrs[k], fx, fy, sr, sg, sb, strip_r0[k], strip_h[k]);
+
+                    const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
+                    const auto& sp = sky_planes[f];
+                    vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny);
+                    vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny);
+                    vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny);
+                    pix_w[m] = tr.weight;
+                    w_tot += tr.weight;
+                    ++m;
                 }
 
-                double sr = 0.0, sg = 0.0, sb = 0.0;
-                sample_rgb_lanczos3_2d(rgb_frames[f].data(), fx, fy, sr, sg, sb);
-
-                const double inv_f = 1.0 / std::max(0.25, tr.flux_scale);
-                const auto& sp = sky_planes[f];
-                vals_r[m] = sr * inv_f - (sp.c0[0] + sp.cx[0] * nx + sp.cy[0] * ny);
-                vals_g[m] = sg * inv_f - (sp.c0[1] + sp.cx[1] * nx + sp.cy[1] * ny);
-                vals_b[m] = sb * inv_f - (sp.c0[2] + sp.cx[2] * nx + sp.cy[2] * ny);
-                pix_w[m] = tr.weight;
-                w_tot += tr.weight;
-                ++m;
-            }
-
-            if (m > 0 && w_tot > 0.0) {
-                const double inv_wt = 1.0 / w_tot;
-                for (int j = 0; j < m; ++j) pix_w[j] *= inv_wt;
-                dst_row[3 * c + 0] = static_cast<float>(winsorized_weighted_combine(vals_r, pix_w, m, ref_sky_med[0]));
-                dst_row[3 * c + 1] = static_cast<float>(winsorized_weighted_combine(vals_g, pix_w, m, ref_sky_med[1]));
-                dst_row[3 * c + 2] = static_cast<float>(winsorized_weighted_combine(vals_b, pix_w, m, ref_sky_med[2]));
+                if (m > 0 && w_tot > 0.0) {
+                    const double inv_wt = 1.0 / w_tot;
+                    for (int j = 0; j < m; ++j) pix_w[j] *= inv_wt;
+                    dst_row[3 * c + 0] = static_cast<float>(winsorized_weighted_combine(vals_r, pix_w, m, ref_sky_med[0]));
+                    dst_row[3 * c + 1] = static_cast<float>(winsorized_weighted_combine(vals_g, pix_w, m, ref_sky_med[1]));
+                    dst_row[3 * c + 2] = static_cast<float>(winsorized_weighted_combine(vals_b, pix_w, m, ref_sky_med[2]));
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_cache.hpp"
 #include "types.hpp"
 #include <string>
 #include <vector>
@@ -52,11 +53,12 @@ struct EmStats {
 // Lanczos-3 resampling, differential planar sky matching, and either per-pixel temporal
 // Winsorized Sigma Clipping (default) or Expectation-Maximization (EM) mixture stacking.
 std::vector<float> integrate_frames(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     std::vector<FrameTransform>& transforms,
     StackMode mode = StackMode::Winsorized,
     const EmConfig& em_cfg = EmConfig{},
-    EmStats* em_stats_out = nullptr
+    EmStats* em_stats_out = nullptr,
+    const std::vector<float>* flat_rgb = nullptr
 );
 
 } // namespace astro

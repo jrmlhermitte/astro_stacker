@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_cache.hpp"
 #include "types.hpp"
 #include <string>
 #include <vector>
@@ -46,7 +47,7 @@ FlatChromaMode parse_flat_chroma_mode(const std::string& s);
 
 // Estimate empirical synthetic flat field V(x) in physical active sensor coordinates (ACTIVE_H * ACTIVE_W * 3)
 std::vector<float> estimate_synthetic_flat(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     const std::vector<FrameTransform>& transforms,
     const FlatFieldConfig& cfg,
     FlatFieldStats& stats_out

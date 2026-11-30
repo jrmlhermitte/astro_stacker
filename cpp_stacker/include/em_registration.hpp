@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_cache.hpp"
 #include "types.hpp"
 #include <string>
 #include <vector>
@@ -57,7 +58,7 @@ struct EmRegStats {
 //   Phase B: Full-resolution leave-one-out Huber-IRLS Gauss-Newton EM refinement over
 //            4-DOF similarity (dx, dy, dtheta, scale) + image-space flux scaling & Laplace covariance.
 std::vector<FrameTransform> register_all_frames_em_image(
-    const std::vector<std::vector<float>>& rgb_frames,
+    FrameCache& cache,
     const std::vector<std::string>& filenames,
     const std::vector<int>& valid_rows_vec,
     int ref_index,
