@@ -445,11 +445,13 @@ inline double em_pixel_combine(
             const double r = 1.0 / (1.0 + std::exp(z));
             resp[i] = r;
 
-            const double prec = frame_w[i] * (r + (1.0 - r) * inv_k2);
+            // Zero-weight M-step for extreme outliers (matches uniform/broad outlier component
+            // so -3000 ADU cold/over-subtracted hot-pixel defects cannot leave dark drift streaks)
+            const double prec = frame_w[i] * r;
             num += prec * vals[i];
             den += prec;
         }
-        if (den > 0.0) {
+        if (den > 1e-12) {
             mu = num / den;
         }
     }

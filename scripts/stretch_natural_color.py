@@ -96,16 +96,23 @@ def natural_stretch_u8(
     sky_med = np.median(roi, axis=(0, 1)).astype(np.float64)
     sub = rgb.astype(np.float32) - sky_med.astype(np.float32)
 
-    # 2. Photometric highlight white balance on clean astronomical signal pixels
-    #    (neutralizes the 2x green RGGB sensor response without amplifying channel noise)
+    # 2. Photometric highlight white balance on clean, UNSATURATED astronomical signal pixels
+    #    (neutralizes the 2x green RGGB sensor response without amplifying channel noise
+    #     or letting clipped star cores skew the white balance)
     sub_roi = sub[128:-128:4, 128:-128:4, :]
     lum_roi = 0.25 * sub_roi[:, :, 0] + 0.50 * sub_roi[:, :, 1] + 0.25 * sub_roi[:, :, 2]
     lum_mad = float(np.median(np.abs(lum_roi)) * 1.4826)
     lum_mad = max(lum_mad, 1e-3)
 
+    # Estimate raw sensor saturation ceiling (Canon 14-bit headroom is ~11,500-13,300 ADU above pedestal)
+    raw_max = np.max(sub, axis=2)
+    raw_max_roi = np.max(sub_roi, axis=2)
+    p9999 = float(np.percentile(raw_max_roi, 99.99))
+    sat_ceil = min(10500.0, max(p9999 * 1.05, 4000.0))
+
     lo_sig = 6.0 * lum_mad
-    hi_sig = float(np.percentile(lum_roi, 99.98))
-    mask = (lum_roi > lo_sig) & (lum_roi < max(hi_sig, lo_sig * 2.0))
+    hi_sig = min(float(np.percentile(lum_roi, 99.95)), 0.65 * sat_ceil)
+    mask = (lum_roi > lo_sig) & (lum_roi < max(hi_sig, lo_sig * 2.0)) & (raw_max_roi < 0.70 * sat_ceil)
     if np.sum(mask) >= 50:
         sig_rgb = np.median(sub_roi[mask], axis=0).astype(np.float64)
         sig_rgb = np.maximum(sig_rgb, 1e-3)
@@ -115,6 +122,12 @@ def natural_stretch_u8(
     else:
         wb = np.array([1.25, 0.78, 1.15], dtype=np.float64)
 
+    # Smooth raw-saturation ramp: pixels where any raw channel approaches sensor clipping
+    # have unreliable chroma (R≈G≈B clipped), so blend them smoothly toward neutral luminance
+    # BEFORE white balance & SCNR to prevent pink/red cores and cyan rings.
+    t_raw = np.clip((raw_max - 0.55 * sat_ceil) / max(0.35 * sat_ceil, 1.0), 0.0, 1.0)
+    t_raw = t_raw * t_raw * (3.0 - 2.0 * t_raw)  # smoothstep
+
     cal = sub * wb.astype(np.float32)
 
     # 3. Mild Average-Neutral SCNR to suppress residual green chromatic sky noise
@@ -122,6 +135,10 @@ def natural_stretch_u8(
         avg_rb = 0.5 * (cal[:, :, 0] + cal[:, :, 2])
         g_excess = np.maximum(cal[:, :, 1] - avg_rb, 0.0)
         cal[:, :, 1] -= np.float32(scnr_amount) * g_excess
+
+    # Blend raw-clipped star cores toward neutral highlight luminance before stretching
+    lum_cal = 0.2126 * cal[:, :, 0] + 0.7152 * cal[:, :, 1] + 0.0722 * cal[:, :, 2]
+    cal = cal * (1.0 - t_raw[:, :, None]) + np.maximum(lum_cal, raw_max)[:, :, None] * t_raw[:, :, None]
 
     # 4. Luminance-preserving Lupton asinh stretch
     lum = 0.2126 * cal[:, :, 0] + 0.7152 * cal[:, :, 1] + 0.0722 * cal[:, :, 2]
@@ -143,9 +160,17 @@ def natural_stretch_u8(
     rgb_shift = np.maximum(cal - black_lvl, 0.0)
     out = rgb_shift * ratio[:, :, None]
 
-    # Soft highlight rolloff (avoid harsh channel clipping)
+    # Highlight-safe desaturation toward neutral white near display clipping (avoids pink/red cores)
+    f_clamped = np.clip(f_l, 0.0, 1.0)
+    t_hi = np.clip((f_clamped - 0.80) / 0.18, 0.0, 1.0)
+    t_hi = t_hi * t_hi * (3.0 - 2.0 * t_hi)
+    desat = np.maximum(t_raw, t_hi)[:, :, None]
+    out = out * (1.0 - desat) + f_clamped[:, :, None] * desat
+
+    # For any remaining channel > 1.0, desaturate smoothly toward white instead of darkening G/B
     max_c = np.max(out, axis=2, keepdims=True)
-    out = np.where(max_c > 1.0, out / np.maximum(max_c, 1e-6), out)
+    over = np.clip((max_c - 1.0) / np.maximum(max_c, 1e-6), 0.0, 1.0)
+    out = out * (1.0 - over) + np.minimum(max_c, 1.0) * over
     out = np.clip(out, 0.0, 1.0)
 
     # 5. Mild gamma & saturation polish
