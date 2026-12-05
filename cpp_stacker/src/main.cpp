@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr const char* APP_VERSION = "1.0.1";
+constexpr const char* APP_VERSION = "1.0.2";
 
 struct CliArgs {
     std::string lights_dir;

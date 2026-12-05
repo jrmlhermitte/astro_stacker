@@ -1,3 +1,10 @@
+astro-stacker (1.0.2-1) noble; urgency=medium
+
+  * Fix LibRaw >= 0.22 compatibility by deducing data_callback's offset
+    parameter type (int vs INT64) directly from LibRaw's data_callback typedef.
+
+ -- Julien Lhermitte <jrmlhermitte@gmail.com>  Sat, 05 Dec 2026 18:35:04 -0500
+
 astro-stacker (1.0.1-1) noble; urgency=medium
 
   * Install /usr/bin/astro-stacker symlink and astro-stacker(1) man page alias.

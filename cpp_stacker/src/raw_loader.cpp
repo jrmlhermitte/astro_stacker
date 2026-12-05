@@ -14,11 +14,23 @@ namespace astro {
 
 namespace {
 
-void libraw_data_error_cb(void* user_data, const char* /*file*/, const int offset) {
+template <typename>
+struct DataCallbackOffsetType;
+
+template <typename OffsetT>
+struct DataCallbackOffsetType<void (*)(void*, const char*, OffsetT)> {
+    using type = OffsetT;
+};
+
+// LibRaw <= 0.21 uses `const int` for data_callback's offset parameter,
+// while LibRaw >= 0.22 (e.g., Ubuntu 26.10 stonking) widened it to `const INT64`.
+using LibRawDataOffset = typename DataCallbackOffsetType<data_callback>::type;
+
+void libraw_data_error_cb(void* user_data, const char* /*file*/, const LibRawDataOffset offset) {
     if (!user_data) return;
     auto* meta = static_cast<RawFrameMeta*>(user_data);
     if (meta->data_error_count == 0) {
-        meta->first_data_error_offset = offset;
+        meta->first_data_error_offset = static_cast<int64_t>(offset);
     }
     meta->data_error_count += 1;
 }

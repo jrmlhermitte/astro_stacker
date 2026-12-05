@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(astro_stacker
-    VERSION 1.0.1
+    VERSION 1.0.2
     DESCRIPTION "C++20/OpenMP deep-sky astrophotography stacking engine"
     HOMEPAGE_URL "https://github.com/jrmlhermitte/astro_stacker"
     LANGUAGES CXX

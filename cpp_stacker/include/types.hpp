@@ -48,7 +48,7 @@ struct RawFrameMeta {
     std::string filename;
     int rc = 0;
     int data_error_count = 0;
-    int first_data_error_offset = -1;
+    int64_t first_data_error_offset = -1;
     uint16_t active_min = 0;
     uint16_t active_max = 0;
     double active_p1 = 0.0;
