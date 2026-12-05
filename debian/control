@@ -1,0 +1,31 @@
+Source: astro-stacker
+Section: science
+Priority: optional
+Maintainer: Julien Lhermitte <jrmlhermitte@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cmake (>= 3.16),
+ pkgconf | pkg-config,
+ libraw-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/jrmlhermitte/astro_stacker
+Vcs-Browser: https://github.com/jrmlhermitte/astro_stacker
+Vcs-Git: https://github.com/jrmlhermitte/astro_stacker.git
+
+Package: astro-stacker
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: C++20/OpenMP deep-sky astrophotography stacking engine
+ astro_stacker is a pure-CPU C++20/OpenMP deep-sky astrophotography stacking
+ engine for raw DSLR exposures. It recovers faint deep-sky signal near the
+ Poisson sky floor amidst unguided mount drift, celestial field rotation,
+ thermal sensor drift, sensor-locked dust motes, optical vignetting, and
+ partially corrupted raw bitstreams.
+ .
+ Key capabilities include LibRaw decoding with partial-row salvage,
+ optical-black and thermal-aware dark calibration, Malvar-He-Cutler linear
+ RGGB demosaicing, chiral-triangle geometric hashing and star-free Expectation
+ Maximization (EM) registration, blind synthetic sensor-space flat-fielding,
+ and Lanczos-3 temporal integration exporting 32-bit TIFF, 16-bit preview
+ TIFF, 32-bit FITS, NumPy .npy, and JSON registration transforms.

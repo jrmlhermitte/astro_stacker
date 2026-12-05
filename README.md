@@ -75,9 +75,40 @@ make PORTABLE=1 -j$(nproc)
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
 ```
 
 Pass `-DASTRO_NATIVE_ARCH=OFF` for portable builds.
+
+### Building a Debian / Ubuntu Package (`.deb`)
+
+The Debian package is named `astro-stacker` (Debian Policy disallows underscores in package names) and installs `/usr/bin/astro_stacker` along with its man page (`man astro_stacker`).
+
+#### Standard Debian build (`dpkg-buildpackage`, recommended / PPA-ready)
+
+```bash
+sudo apt install -y debhelper dpkg-dev devscripts cmake pkg-config libraw-dev lintian
+dpkg-buildpackage -us -uc -b
+```
+
+This writes `../astro-stacker_<version>_<arch>.deb`. Install it with:
+
+```bash
+sudo apt install ../astro-stacker_*.deb
+```
+
+For a signed source package and full Launchpad PPA upload / multi-release instructions, see [`docs/debian_ppa_release.md`](docs/debian_ppa_release.md).
+
+#### Quick standalone `.deb` via CMake / CPack
+
+If you only have CMake installed (without `debhelper`):
+
+```bash
+cmake -B build-deb -DCMAKE_BUILD_TYPE=Release -DASTRO_NATIVE_ARCH=OFF
+cmake --build build-deb -j$(nproc)
+cpack --config build-deb/CPackConfig.cmake -B build-deb/pkg -G DEB
+sudo apt install ./build-deb/pkg/astro-stacker_*.deb
+```
 
 ---
 
@@ -201,7 +232,7 @@ An experimental goal for `--reg-mode em-image` is recovering daytime stars from 
 ### Roadmap
 
 - [ ] Generalize sensor geometry, Bayer phase, black/saturation levels, and file extensions dynamically via `LibRaw` for arbitrary DSLR/mirrorless cameras (`.CR2`, `.CR3`, `.NEF`, `.ARW`, `.DNG`)
-- [ ] Ubuntu Debian packaging (`.deb` / PPA)
+- [x] Ubuntu Debian packaging (`.deb` / PPA)
 - [ ] Interactive UI (desktop, web, or mobile frontend driving the `astro_stacker` core)
 
 ---
@@ -211,11 +242,12 @@ An experimental goal for `--reg-mode em-image` is recovering daytime stars from 
 ```text
 .
 ├── Makefile                # Top-level build & install wrapper
-├── CMakeLists.txt          # CMake build configuration
+├── CMakeLists.txt          # CMake & CPack DEB build configuration
+├── debian/                 # Debian/Ubuntu packaging metadata (dpkg-buildpackage / PPA)
 ├── cpp_stacker/            # C++20/OpenMP stacking engine (include/, src/, Makefile)
 ├── paper/                  # Research paper (LaTeX source, figures, compiled PDF)
 ├── scripts/                # Pure-NumPy evaluation harness, torture tests, figure scripts
-├── docs/                   # Development research notes and baseline analysis
+├── docs/                   # Man page (astro_stacker.1), research notes, and analysis
 └── legacy_2020/            # Archived 2020 Python prototype referenced in the paper
 ```
 

@@ -219,3 +219,18 @@ astro_stacker_notes/
 !paper/figures/
 !paper/figures/*.png
 
+# Debian packaging build artifacts
+debian/.debhelper/
+debian/astro-stacker/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.log
+obj-*/
+*.deb
+*.ddeb
+*.changes
+*.buildinfo
+*.dsc
+
+
