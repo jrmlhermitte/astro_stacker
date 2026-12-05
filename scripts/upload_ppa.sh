@@ -154,6 +154,9 @@ UPSTREAM_VER="${BASE_VERSION%-*}"
 if [[ -t 0 ]]; then
     GPG_TTY="$(tty)"
     export GPG_TTY
+    if [[ "$UNSIGNED" -eq 0 ]] && command -v gpg-connect-agent >/dev/null 2>&1; then
+        gpg-connect-agent updatestartuptty /bye >/dev/null 2>&1 || true
+    fi
 fi
 
 rm -rf "$STAGE_DIR"
@@ -213,7 +216,11 @@ PY
         ORIG_FLAG="-sd"
     fi
 
-    DEBUILD_ARGS=(-S "$ORIG_FLAG")
+    DEBUILD_ARGS=()
+    if [[ -n "${GPG_TTY:-}" ]]; then
+        DEBUILD_ARGS+=(-e GPG_TTY)
+    fi
+    DEBUILD_ARGS+=(-S "$ORIG_FLAG")
     if [[ "$UNSIGNED" -eq 1 ]]; then
         DEBUILD_ARGS+=(-us -uc)
     elif [[ -n "$GPG_KEY" ]]; then
