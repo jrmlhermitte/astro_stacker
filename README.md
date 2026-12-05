@@ -48,9 +48,21 @@ sudo apt install -y g++ make libraw-dev
 
 ---
 
-## Build & Install
+## Install & Build
 
-### Using Make (Recommended)
+### Install on Ubuntu (PPA — Recommended)
+
+Prebuilt `.deb` packages are available via Launchpad PPA for supported Ubuntu releases (22.04 LTS `jammy`, 24.04 LTS `noble`, 26.04 LTS `resolute`, and 26.10 `stonking`):
+
+```bash
+sudo add-apt-repository ppa:jrmlhermitte/astro-stacker
+sudo apt update
+sudo apt install astro-stacker
+```
+
+Both `astro_stacker` and `astro-stacker` (and `man astro_stacker` / `man astro-stacker`) are installed in `/usr/bin`.
+
+### Build from Source — Using Make
 
 ```bash
 make -j$(nproc)
@@ -58,7 +70,7 @@ make -j$(nproc)
 
 The binary is built at `cpp_stacker/build/astro_stacker`.
 
-To install system-wide (defaults to `/usr/local/bin/astro_stacker`):
+To install system-wide (defaults to `/usr/local/bin/astro_stacker`, with `astro-stacker` symlink):
 
 ```bash
 sudo make install
@@ -70,7 +82,7 @@ For portable binaries without host-specific `-march=native` instructions (e.g., 
 make PORTABLE=1 -j$(nproc)
 ```
 
-### Using CMake
+### Build from Source — Using CMake
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -82,7 +94,7 @@ Pass `-DASTRO_NATIVE_ARCH=OFF` for portable builds.
 
 ### Building a Debian / Ubuntu Package (`.deb`)
 
-The Debian package is named `astro-stacker` (Debian Policy disallows underscores in package names) and installs `/usr/bin/astro_stacker` along with its man page (`man astro_stacker`).
+The Debian package is named `astro-stacker` (Debian Policy disallows underscores in package names) and installs `/usr/bin/astro_stacker` along with the `/usr/bin/astro-stacker` symlink and man page (`man astro_stacker` / `man astro-stacker`).
 
 #### Standard Debian build (`dpkg-buildpackage`, recommended / PPA-ready)
 

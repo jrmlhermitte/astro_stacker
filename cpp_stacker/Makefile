@@ -47,12 +47,14 @@ $(TARGET): $(OBJS)
 install: $(TARGET)
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 755 $(TARGET) "$(DESTDIR)$(BINDIR)/astro_stacker"
+	ln -sf astro_stacker "$(DESTDIR)$(BINDIR)/astro-stacker"
 	install -d "$(DESTDIR)$(MANDIR)/man1"
 	install -m 644 ../docs/astro_stacker.1 "$(DESTDIR)$(MANDIR)/man1/astro_stacker.1"
+	ln -sf astro_stacker.1 "$(DESTDIR)$(MANDIR)/man1/astro-stacker.1"
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/astro_stacker"
-	rm -f "$(DESTDIR)$(MANDIR)/man1/astro_stacker.1"
+	rm -f "$(DESTDIR)$(BINDIR)/astro_stacker" "$(DESTDIR)$(BINDIR)/astro-stacker"
+	rm -f "$(DESTDIR)$(MANDIR)/man1/astro_stacker.1" "$(DESTDIR)$(MANDIR)/man1/astro-stacker.1"
 
 -include $(DEPS)
 

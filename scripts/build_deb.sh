@@ -132,12 +132,15 @@ if [[ "$INSTALL_TEST" -eq 1 ]]; then
     echo "==> Installing ${DEB_FILE} for smoke test..."
     sudo apt-get install --reinstall -y "$DEB_FILE"
 
-    echo "==> Verifying installed binary and man page..."
+    echo "==> Verifying installed binary, alias symlink, and man page..."
     test "$(command -v astro_stacker)" = "/usr/bin/astro_stacker"
+    test "$(command -v astro-stacker)" = "/usr/bin/astro-stacker"
     ldd /usr/bin/astro_stacker
     astro_stacker --version
+    astro-stacker --version
     astro_stacker --help >/dev/null
     man -w astro_stacker
+    man -w astro-stacker
     dpkg -L "$PKG_NAME"
 
     if [[ -n "$LIGHTS_DIR" ]]; then

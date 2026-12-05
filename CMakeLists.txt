@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(astro_stacker
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "C++20/OpenMP deep-sky astrophotography stacking engine"
     HOMEPAGE_URL "https://github.com/jrmlhermitte/astro_stacker"
     LANGUAGES CXX
@@ -47,6 +47,16 @@ target_link_libraries(astro_stacker PRIVATE
 include(GNUInstallDirs)
 install(TARGETS astro_stacker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES docs/astro_stacker.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(CODE "
+    execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+        astro_stacker
+        \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/astro-stacker\"
+    )
+    execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink
+        astro_stacker.1
+        \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_MANDIR}/man1/astro-stacker.1\"
+    )
+")
 
 if(ASTRO_INSTALL_DOCS)
     install(FILES README.md DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/astro-stacker)

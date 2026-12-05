@@ -55,9 +55,12 @@ jobs:
         run: |
           sudo apt-get install -y ../astro-stacker_*_*.deb
           test "$(command -v astro_stacker)" = "/usr/bin/astro_stacker"
+          test "$(command -v astro-stacker)" = "/usr/bin/astro-stacker"
           astro_stacker --version
+          astro-stacker --version
           astro_stacker --help >/dev/null
           man -w astro_stacker
+          man -w astro-stacker
           sudo apt-get remove -y astro-stacker
 
       - name: Verify CMake + CTest + CPack DEB build
