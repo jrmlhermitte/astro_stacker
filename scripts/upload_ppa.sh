@@ -161,9 +161,9 @@ mkdir -p "$STAGE_DIR"
 
 ORIG_TAR="${STAGE_DIR}/${PKG_NAME}_${UPSTREAM_VER}.orig.tar.gz"
 echo "==> Creating upstream orig tarball from git ref '${GIT_REF}': ${ORIG_TAR}"
-git archive --format=tar.gz --prefix="${PKG_NAME}-${UPSTREAM_VER}/" "$GIT_REF" \
-    -- . ':!debian' ':!paper' ':!legacy_2020' \
-    -o "$ORIG_TAR"
+git archive --format=tar.gz --prefix="${PKG_NAME}-${UPSTREAM_VER}/" \
+    -o "$ORIG_TAR" "$GIT_REF" \
+    -- . ':!debian' ':!paper' ':!legacy_2020'
 
 declare -a SERIES_LIST=()
 USE_EXACT_CHANGELOG=0
