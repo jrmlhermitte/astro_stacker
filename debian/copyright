@@ -1,10 +1,10 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: astro_stacker
-Upstream-Contact: Julien Lhermitte <jrmlhermitte@gmail.com>
+Upstream-Contact: https://github.com/jrmlhermitte/astro_stacker/issues
 Source: https://github.com/jrmlhermitte/astro_stacker
 
 Files: *
-Copyright: 2020-2026 Julien Lhermitte <jrmlhermitte@gmail.com>
+Copyright: 2020-2026 Julien Lhermitte
 License: GPL-3
 
 License: GPL-3

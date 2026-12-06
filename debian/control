@@ -1,7 +1,7 @@
 Source: astro-stacker
 Section: science
 Priority: optional
-Maintainer: Julien Lhermitte <jrmlhermitte@gmail.com>
+Maintainer: Julien Lhermitte <705366+jrmlhermitte@users.noreply.github.com>
 Build-Depends:
  debhelper-compat (= 13),
  cmake (>= 3.16),

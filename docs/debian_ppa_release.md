@@ -89,7 +89,7 @@ Use [`scripts/upload_ppa.sh`](../scripts/upload_ppa.sh) to stage a clean `.orig.
 ```
 
 Optional flags (`./scripts/upload_ppa.sh --help`):
-- `--gpg-key <fingerprint>` — choose a specific GPG key if you have multiple
+- `--gpg-key <fingerprint>` — specify your GPG key ID/fingerprint (required when `debian/changelog` uses a GitHub noreply email that differs from your GPG key's email)
 - `--ppa-rev <N>` — bump the PPA suffix (`~ppa2~<series>1`) when re-uploading the same upstream version
 - `--orig-mode auto|sa|sd` — control whether `.orig.tar.gz` is included (`auto` passes `-sa` for the first series and `-sd` for subsequent ones; use `sd` if the `.orig.tar.gz` is already uploaded to Launchpad)
 - `--ref <git-ref>` — archive a specific git tag or commit instead of `HEAD`
