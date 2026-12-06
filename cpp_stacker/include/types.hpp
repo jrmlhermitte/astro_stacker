@@ -1,33 +1,54 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace astro {
 
-// CAMERA-SPECIFIC (Canon EOS 1100D / Rebel T3, 14-bit RGGB):
-// Compile-time sensor dimensions, active area margins, and left optical-black
-// (OB) strip coordinates. Generalizing to arbitrary cameras requires replacing
-// these constants with runtime dimensions populated from LibRaw::imgdata.sizes
-// and LibRaw::imgdata.color.
-inline constexpr int RAW_W = 4352;
-inline constexpr int RAW_H = 2874;
-inline constexpr int TOP_MARGIN = 18;
-inline constexpr int LEFT_MARGIN = 62;
-inline constexpr int ACTIVE_W = 4290;
-inline constexpr int ACTIVE_H = 2856;
-inline constexpr size_t ACTIVE_PIXELS = static_cast<size_t>(ACTIVE_W) * ACTIVE_H;
-inline constexpr int OB_LEFT_START = 2;
-inline constexpr int OB_LEFT_END = 60; // [2, 60) -> 58 cols of left optical black
-inline constexpr int ROI_MARGIN = 64;
+// Runtime sensor geometry (defaulting to Canon EOS 1100D / Rebel T3, 14-bit RGGB).
+// Populated dynamically at startup from LibRaw::imgdata.sizes via set_sensor_geometry().
+inline int RAW_W = 4352;
+inline int RAW_H = 2874;
+inline int TOP_MARGIN = 18;
+inline int LEFT_MARGIN = 62;
+inline int ACTIVE_W = 4290;
+inline int ACTIVE_H = 2856;
+inline size_t ACTIVE_PIXELS = static_cast<size_t>(ACTIVE_W) * ACTIVE_H;
+inline int OB_LEFT_START = 2;
+inline int OB_LEFT_END = 60; // [2, 60) -> 58 cols of left optical black
+inline int ROI_MARGIN = 64;
+inline double CX_CENTER = (ACTIVE_W - 1) * 0.5;
+inline double CY_CENTER = (ACTIVE_H - 1) * 0.5;
+
+inline void set_sensor_geometry(
+    int raw_w,
+    int raw_h,
+    int top_margin,
+    int left_margin,
+    int active_w,
+    int active_h
+) {
+    RAW_W = raw_w;
+    RAW_H = raw_h;
+    TOP_MARGIN = top_margin;
+    LEFT_MARGIN = left_margin;
+    ACTIVE_W = active_w;
+    ACTIVE_H = active_h;
+    ACTIVE_PIXELS = static_cast<size_t>(active_w) * static_cast<size_t>(active_h);
+    OB_LEFT_START = 2;
+    OB_LEFT_END = std::max(OB_LEFT_START + 2, left_margin - 2);
+    CX_CENTER = (active_w - 1) * 0.5;
+    CY_CENTER = (active_h - 1) * 0.5;
+}
 
 struct RawFrameMeta {
     std::string filepath;
     std::string filename;
     int rc = 0;
     int data_error_count = 0;
-    int first_data_error_offset = -1;
+    int64_t first_data_error_offset = -1;
     uint16_t active_min = 0;
     uint16_t active_max = 0;
     double active_p1 = 0.0;

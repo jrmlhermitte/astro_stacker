@@ -2,6 +2,7 @@
 #include "demosaic.hpp"
 #include "em_registration.hpp"
 #include "flat_field.hpp"
+#include "frame_cache.hpp"
 #include "integrator.hpp"
 #include "io_export.hpp"
 #include "raw_loader.hpp"
@@ -10,6 +11,7 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -21,7 +23,7 @@
 
 namespace {
 
-constexpr const char* APP_VERSION = "1.0.0";
+constexpr const char* APP_VERSION = "1.0.2";
 
 struct CliArgs {
     std::string lights_dir;
@@ -36,11 +38,14 @@ struct CliArgs {
     std::string em_log;
     std::string reg_mode = "stars";
     std::string em_reg_log;
+    double em_max_shift = 512.0;
+    double em_angle_search = 1.5;
     double sim_add_noise = 0.0;
     std::string flat_mode = "none";
     std::string flat_chroma = "coupled";
     std::string save_flat;
     std::string load_flat;
+    std::string cache_dir = "auto";
     int flat_iters = 3;
     bool show_help = false;
     bool show_version = false;
@@ -49,10 +54,11 @@ struct CliArgs {
 void print_usage(std::ostream& os) {
     os << "astro_stacker " << APP_VERSION << " - C++20/OpenMP deep-sky astrophotography stacking engine\n\n"
        << "Usage:\n"
-       << "  astro_stacker --lights <dir> --darks <dir> [OUTPUTS...] [OPTIONS...]\n\n"
-       << "Required inputs:\n"
-       << "  --lights <dir>           Directory containing raw light .CR2 exposures\n"
-       << "  --darks <dir>            Directory containing raw dark .CR2 exposures\n\n"
+       << "  astro_stacker --lights <dir> [--darks <dir>] [OUTPUTS...] [OPTIONS...]\n\n"
+       << "Inputs:\n"
+       << "  --lights <dir>           Directory containing raw light .CR2 exposures (required)\n"
+       << "  --darks <dir>            Directory containing raw dark .CR2 exposures (optional;\n"
+       << "                           if omitted, optical-black pedestal subtraction only)\n\n"
        << "Outputs (specify at least one):\n"
        << "  --out-tif <file.tif>         32-bit IEEE-754 linear RGB TIFF\n"
        << "  --out-preview-tif <file.tif> 16-bit auto-stretched RGB preview TIFF\n"
@@ -64,6 +70,8 @@ void print_usage(std::ostream& os) {
        << "                               (default: automatically select sharpest frame)\n"
        << "  --reg-mode <mode>            Registration mode: stars (default), em-image\n"
        << "  --em-reg-log <file.json>     Write detailed EM registration stats JSON\n"
+       << "  --em-max-shift <px>          Max EM coarse shift search radius (default: 512)\n"
+       << "  --em-angle-search <deg>      Max EM coarse rotation search +/-deg (default: 1.5)\n"
        << "  --sim-add-noise <ADU>        Inject deterministic Gaussian noise (low-SNR benchmark)\n"
        << "  --stack-mode <mode>          Temporal stacking mode: winsorized (default), em\n"
        << "  --em-log <file.json>         Write detailed EM hyperparameters & stats JSON\n"
@@ -73,7 +81,8 @@ void print_usage(std::ostream& os) {
        << "  --flat-chroma <mode>         Flat chromaticity: coupled (default), per-channel\n"
        << "  --flat-iters <N>             Iterations for iterative flat modes (default: 3)\n"
        << "  --save-flat <file.npy>       Save estimated synthetic flat field (.npy)\n"
-       << "  --load-flat <file.npy>       Load and apply an existing flat field (.npy)\n\n"
+       << "  --load-flat <file.npy>       Load and apply an existing flat field (.npy)\n"
+       << "  --cache-dir <dir|auto|none>  Disk cache dir for low-RAM streaming (default: auto)\n\n"
        << "General:\n"
        << "  -h, --help                   Show this help message and exit\n"
        << "  -v, --version                Show version and exit\n\n"
@@ -110,6 +119,8 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (key == "--out-preview-tif") args.out_preview_tif = next_val();
         else if (key == "--reg-mode") args.reg_mode = next_val();
         else if (key == "--em-reg-log") args.em_reg_log = next_val();
+        else if (key == "--em-max-shift") args.em_max_shift = std::stod(next_val());
+        else if (key == "--em-angle-search") args.em_angle_search = std::stod(next_val());
         else if (key == "--sim-add-noise") args.sim_add_noise = std::stod(next_val());
         else if (key == "--stack-mode") args.stack_mode = next_val();
         else if (key == "--em-log") args.em_log = next_val();
@@ -117,6 +128,7 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (key == "--flat-chroma") args.flat_chroma = next_val();
         else if (key == "--save-flat") args.save_flat = next_val();
         else if (key == "--load-flat") args.load_flat = next_val();
+        else if (key == "--cache-dir") args.cache_dir = next_val();
         else if (key == "--flat-iters") args.flat_iters = std::stoi(next_val());
         else {
             throw std::runtime_error("Unknown CLI argument: " + key + " (use --help for usage)");
@@ -125,9 +137,9 @@ CliArgs parse_cli(int argc, char** argv) {
     const bool has_any_output =
         !args.out_npy.empty() || !args.out_transforms.empty() ||
         !args.out_fits.empty() || !args.out_tif.empty() || !args.out_preview_tif.empty();
-    if (args.lights_dir.empty() || args.darks_dir.empty() || !has_any_output) {
+    if (args.lights_dir.empty() || !has_any_output) {
         throw std::runtime_error(
-            "Missing required arguments: --lights, --darks, and at least one output "
+            "Missing required arguments: --lights and at least one output "
             "(--out-tif, --out-preview-tif, --out-fits, --out-npy, or --out-transforms). "
             "Run with --help for full usage."
         );
@@ -157,57 +169,122 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // 1. Load & validate darks and lights (.CR2 strictly)
+        // 1. Auto-detect sensor geometry from lights and load & build master dark (if provided)
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<astro::RawSensorFrame> clean_darks;
-        std::vector<astro::RawFrameMeta> dark_metas;
-        astro::load_cr2_directory(args.darks_dir, clean_darks, dark_metas);
-
-        std::vector<astro::RawSensorFrame> clean_lights;
-        std::vector<astro::RawFrameMeta> light_metas;
-        astro::load_cr2_directory(args.lights_dir, clean_lights, light_metas);
-        const auto t1 = std::chrono::steady_clock::now();
-
-        if (clean_lights.empty()) {
-            throw std::runtime_error("Zero clean light frames found in " + args.lights_dir);
+        if (!astro::configure_sensor_geometry_from_directory(args.lights_dir)) {
+            throw std::runtime_error("No readable .CR2 light frames found in " + args.lights_dir);
         }
 
-        // 2. Build master dark & calibrate + demosaic all clean light frames
-        const std::vector<float> master_dark = astro::build_master_dark(clean_darks);
-        const int n_lights = static_cast<int>(clean_lights.size());
-        std::vector<std::vector<float>> rgb_frames(n_lights);
-        std::vector<astro::FrameQuality> qualities(n_lights);
+        std::vector<astro::RawFrameMeta> dark_metas;
+        std::vector<float> master_dark;
+        const auto t_dark0 = std::chrono::steady_clock::now();
+        if (!args.darks_dir.empty()) {
+            std::vector<astro::RawSensorFrame> clean_darks;
+            astro::load_cr2_directory(args.darks_dir, clean_darks, dark_metas);
+            if (clean_darks.empty()) {
+                throw std::runtime_error("Zero clean dark frames found in " + args.darks_dir);
+            }
+            master_dark = astro::build_master_dark(clean_darks);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto t2 = t1;
+        (void)t_dark0;
 
-        const auto t2 = std::chrono::steady_clock::now();
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < n_lights; ++i) {
+        // 2. Decide in-RAM vs disk-backed NVMe streaming cache for light frames
+        const std::vector<std::string> light_paths = astro::list_strict_cr2_files(args.lights_dir);
+        const int n_paths = static_cast<int>(light_paths.size());
+        if (n_paths == 0) {
+            throw std::runtime_error("Zero .CR2 light frames found in " + args.lights_dir);
+        }
+
+        std::string disk_cache_parent;
+        if (args.cache_dir == "none") {
+            disk_cache_parent.clear();
+        } else if (args.cache_dir != "auto") {
+            disk_cache_parent = args.cache_dir;
+        } else {
+            const uint64_t est_rgb_bytes = static_cast<uint64_t>(n_paths) * astro::ACTIVE_PIXELS * 12ULL;
+            if (est_rgb_bytes > 2500000000ULL) {
+                const std::string first_out =
+                    !args.out_tif.empty() ? args.out_tif :
+                    !args.out_preview_tif.empty() ? args.out_preview_tif :
+                    !args.out_fits.empty() ? args.out_fits :
+                    !args.out_npy.empty() ? args.out_npy : args.out_transforms;
+                const std::filesystem::path p(first_out);
+                disk_cache_parent = p.has_parent_path() ? p.parent_path().string() : ".";
+            }
+        }
+
+        astro::FrameCache cache;
+        cache.init(n_paths, disk_cache_parent);
+
+        // Stream-load, validate, calibrate, demosaic, and star-detect each light frame
+        // (keeps peak RAM bounded to ~stream_threads frames instead of N * 217 MB!)
+        std::vector<astro::RawFrameMeta> light_metas(n_paths);
+        std::vector<astro::FrameQuality> raw_qualities(n_paths);
+        std::vector<uint8_t> is_clean_vec(n_paths, 0);
+
+        const int stream_threads = cache.is_disk_backed()
+            ? std::min(omp_get_max_threads(), 4)
+            : omp_get_max_threads();
+
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
+        for (int i = 0; i < n_paths; ++i) {
+            astro::RawSensorFrame raw_frame;
+            const bool ok = astro::load_and_validate_cr2(light_paths[i], raw_frame);
+            light_metas[i] = raw_frame.meta;
+            if (!ok) continue;
+
             std::vector<float> cfa_cal;
-            astro::calibrate_light_cfa(clean_lights[i], master_dark, cfa_cal);
-            rgb_frames[i].resize(astro::ACTIVE_PIXELS * 3);
-            astro::demosaic_mhc_rggb(cfa_cal.data(), astro::ACTIVE_H, astro::ACTIVE_W, rgb_frames[i].data());
+            astro::calibrate_light_cfa(raw_frame, master_dark, cfa_cal);
+            raw_frame.active_cfa.clear();
+            raw_frame.active_cfa.shrink_to_fit();
+
+            std::vector<float> rgb(astro::ACTIVE_PIXELS * 3);
+            astro::demosaic_mhc_rggb(cfa_cal.data(), astro::ACTIVE_H, astro::ACTIVE_W, rgb.data());
+            cfa_cal.clear();
+            cfa_cal.shrink_to_fit();
 
             if (args.sim_add_noise > 0.0) {
                 std::mt19937 rng(12345u + static_cast<uint32_t>(i) * 9973u);
                 std::normal_distribution<float> dist(0.0f, static_cast<float>(args.sim_add_noise));
-                for (float& v : rgb_frames[i]) v += dist(rng);
+                for (float& v : rgb) v += dist(rng);
             }
 
             std::vector<float> lum;
-            astro::compute_luminance_from_rgb(rgb_frames[i].data(), astro::ACTIVE_H, astro::ACTIVE_W, lum);
-            qualities[i] = astro::analyze_frame_stars(
+            astro::compute_luminance_from_rgb(rgb.data(), astro::ACTIVE_H, astro::ACTIVE_W, lum);
+            raw_qualities[i] = astro::analyze_frame_stars(
                 lum,
                 i,
-                clean_lights[i].meta.filename,
-                clean_lights[i].meta.valid_active_rows
+                raw_frame.meta.filename,
+                raw_frame.meta.valid_active_rows
             );
-        }
-        const auto t3 = std::chrono::steady_clock::now();
+            lum.clear();
+            lum.shrink_to_fit();
 
-        // Free raw uint16 buffers now that calibrated float32 RGB frames are ready
-        clean_darks.clear();
-        clean_darks.shrink_to_fit();
-        clean_lights.clear();
-        clean_lights.shrink_to_fit();
+            cache.store_rgb(i, rgb);
+            is_clean_vec[i] = 1;
+        }
+        master_dark.clear();
+        master_dark.shrink_to_fit();
+
+        std::vector<int> keep_indices;
+        std::vector<astro::FrameQuality> qualities;
+        keep_indices.reserve(n_paths);
+        qualities.reserve(n_paths);
+        for (int i = 0; i < n_paths; ++i) {
+            if (is_clean_vec[i]) {
+                raw_qualities[i].frame_index = static_cast<int>(keep_indices.size());
+                keep_indices.push_back(i);
+                qualities.push_back(std::move(raw_qualities[i]));
+            }
+        }
+        const int n_lights = static_cast<int>(keep_indices.size());
+        if (n_lights == 0) {
+            throw std::runtime_error("Zero clean light frames found in " + args.lights_dir);
+        }
+        cache.compact(keep_indices);
+        const auto t3 = std::chrono::steady_clock::now();
 
         // 3. Select coordinate-grid reference frame (explicit CLI origin if provided, otherwise autonomous sharpest)
         int ref_idx = -1;
@@ -235,42 +312,44 @@ int main(int argc, char** argv) {
                 vrows[i] = qualities[i].valid_rows;
             }
             astro::EmRegConfig reg_cfg{};
+            reg_cfg.max_shift_px = args.em_max_shift;
+            reg_cfg.angle_search_deg = args.em_angle_search;
             transforms = astro::register_all_frames_em_image(
-                rgb_frames, fnames, vrows, ref_idx, reg_cfg, &em_reg_stats
+                cache, fnames, vrows, ref_idx, reg_cfg, &em_reg_stats
             );
         } else {
             transforms = astro::register_all_frames(qualities, ref_idx);
         }
         const auto t4 = std::chrono::steady_clock::now();
 
-        // 3b. Optional synthetic / empirical flat-field estimation & application in sensor coordinates
+        // 3b. Optional synthetic / empirical flat-field estimation (applied on-the-fly during integration)
         astro::FlatFieldStats flat_stats{};
+        std::vector<float> flat_rgb;
         const astro::FlatMode flat_mode_enum = astro::parse_flat_mode(args.flat_mode);
         if (!args.load_flat.empty()) {
-            const std::vector<float> flat_rgb = astro::read_npy_f32_rgb(args.load_flat);
+            flat_rgb = astro::read_npy_f32_rgb(args.load_flat);
             flat_stats = astro::summarize_flat_field(flat_rgb);
-            astro::apply_flat_field_inplace(rgb_frames, flat_rgb);
         } else if (flat_mode_enum != astro::FlatMode::None) {
             astro::FlatFieldConfig flat_cfg;
             flat_cfg.mode = flat_mode_enum;
             flat_cfg.chroma = astro::parse_flat_chroma_mode(args.flat_chroma);
             flat_cfg.iter_passes = std::max(1, args.flat_iters);
-            const std::vector<float> flat_rgb = astro::estimate_synthetic_flat(
-                rgb_frames, transforms, flat_cfg, flat_stats
+            flat_rgb = astro::estimate_synthetic_flat(
+                cache, transforms, flat_cfg, flat_stats
             );
             if (!args.save_flat.empty()) {
                 astro::write_npy_f32_rgb(args.save_flat, flat_rgb);
             }
-            astro::apply_flat_field_inplace(rgb_frames, flat_rgb);
         }
         const auto t4b = std::chrono::steady_clock::now();
 
-        // 4. Integrate stack
+        // 4. Integrate stack (strip-streamed with on-the-fly flat division)
         const astro::StackMode stack_mode_enum = astro::parse_stack_mode(args.stack_mode);
         astro::EmConfig em_cfg{};
         astro::EmStats em_stats{};
         const std::vector<float> stacked_rgb = astro::integrate_frames(
-            rgb_frames, transforms, stack_mode_enum, em_cfg, &em_stats
+            cache, transforms, stack_mode_enum, em_cfg, &em_stats,
+            flat_rgb.empty() ? nullptr : &flat_rgb
         );
         const auto t5 = std::chrono::steady_clock::now();
 
@@ -372,6 +451,8 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(4)
                   << "{\n"
                   << "  \"omp_max_threads\": " << omp_get_max_threads() << ",\n"
+                  << "  \"active_w\": " << astro::ACTIVE_W << ",\n"
+                  << "  \"active_h\": " << astro::ACTIVE_H << ",\n"
                   << "  \"darks_inspected\": " << dark_metas.size() << ",\n"
                   << "  \"darks_clean\": " << (dark_metas.size() - [&]() {
                          size_t bad = 0; for (const auto& m : dark_metas) if (!m.is_clean) ++bad; return bad;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_cache.hpp"
 #include "types.hpp"
 #include <string>
 #include <vector>
@@ -20,7 +21,7 @@ struct EmConfig {
     double init_pi = 0.03;
     double pi_min = 1e-4;
     double pi_max = 0.25;
-    double outlier_scale = 2.8;     // sigma_out = outlier_scale * sigma_in
+    double outlier_scale = 10.0;    // sigma_out = outlier_scale * sigma_in (broad outlier component)
     double prior_strength = 0.25;   // fractional prior weight toward ensemble median variance
     double weight_min_rel = 0.35;   // floor on relative frame weight to protect Kish N_eff
     double weight_max_rel = 1.85;   // ceiling on relative frame weight to protect Kish N_eff
@@ -52,11 +53,12 @@ struct EmStats {
 // Lanczos-3 resampling, differential planar sky matching, and either per-pixel temporal
 // Winsorized Sigma Clipping (default) or Expectation-Maximization (EM) mixture stacking.
 std::vector<float> integrate_frames(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     std::vector<FrameTransform>& transforms,
     StackMode mode = StackMode::Winsorized,
     const EmConfig& em_cfg = EmConfig{},
-    EmStats* em_stats_out = nullptr
+    EmStats* em_stats_out = nullptr,
+    const std::vector<float>* flat_rgb = nullptr
 );
 
 } // namespace astro

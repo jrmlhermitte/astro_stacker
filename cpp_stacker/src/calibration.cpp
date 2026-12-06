@@ -133,6 +133,11 @@ void calibrate_light_cfa(
         }
     }
 
+    if (master_dark.empty()) {
+        cfa_out = std::move(light_bias_sub);
+        return;
+    }
+
     // Fit per-frame thermal dark scaling factor alpha on known hot dark sites (250..9000 ADU).
     // CAMERA-SPECIFIC (14-bit sensor headroom ~14,335 ADU above ~2048 pedestal):
     // Thresholds (250, 9000, 220, 12500 ADU) should be scaled relative to (maximum - black)

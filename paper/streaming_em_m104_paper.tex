@@ -1,0 +1,224 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.68in,columnsep=0.24in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\graphicspath{{paper/figures_m104/}{figures_m104/}}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{microtype}
+\usepackage{stfloats}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\setlength{\emergencystretch}{1.5em}
+\raggedbottom
+\definecolor{navy}{RGB}{20,54,115}
+\definecolor{crimson}{RGB}{175,35,45}
+\definecolor{tealaccent}{RGB}{15,118,110}
+\definecolor{amberaccent}{RGB}{180,95,6}
+\definecolor{slatebg}{RGB}{244,247,252}
+
+\DeclareRobustCommand{\code}[1]{\texttt{#1}}
+
+\title{\vspace{-1.2em}\textbf{\Large Out-of-Core Expectation-Maximization Registration and Stacking for Star-Starved Deep-Sky Astrophotography: Recovering M104 from 90 Unguided Exposures}\vspace{-0.4em}}
+
+\author{
+  \normalsize\textbf{Julien Lhermitte}\\[0.2em]
+  \small C++20/OpenMP Stacking Engine (\code{cpp\_stacker/}, branch \code{feat/stack-astro-photos})\\
+  \footnotesize Multi-Camera Archive: Canon EOS 1100D (Rebel T3) \& Canon EOS 700D (Rebel T5i)
+  \vspace{-0.8em}
+}
+\date{November 2026}
+
+\begin{document}
+
+\twocolumn[%
+  \begin{@twocolumnfalse}%
+    \maketitle
+    \begin{abstract}
+      \noindent Feature-based star-triangle registration fails catastrophically on star-starved, high-galactic-latitude deep-sky fields where individual exposures contain too few detectable point sources to form geometric invariants. Full-image Expectation-Maximization (EM) registration (\code{--reg-mode em-image}) paired with temporal Gaussian-mixture EM stacking (\code{--stack-mode em}) overcomes this limitation by aligning the extended scene directly, yet scaling full-image EM to long DSLR sessions (e.g., $N=90$ exposures at $18.1\text{\,MP}$) encounters two practical failure modes: (i)~a \textbf{memory wall} ($>26\text{\,GB}$ peak RAM when holding all demosaiced \code{float32} RGB frames and luminance proxies in memory simultaneously), and (ii)~\textbf{multi-modal ghosting} when cumulative unguided drift or mid-session calibration breaks exceed the coarse FFT search radius.
+
+      \smallskip
+      \noindent In this work, we generalize our pure-CPU C++20/OpenMP stacking engine (\code{cpp\_stacker/}) to support dynamic \code{LibRaw} Canon 14-bit RGGB sensor geometry, optional dark calibration, and an automatic out-of-core NVMe streaming cache (\code{FrameCache}) with loop-flipped Phase~B EM accumulation and $192$-row horizontal strip-streamed Lanczos-3 integration. Verified \textbf{bit-for-bit identical} ($\max|\Delta|=0.0$) against the in-RAM path, the streaming architecture cuts peak RSS on a $90\times 30\text{\,s}$ ($45\text{\,min}$) Canon EOS 700D session of the Sombrero Galaxy (M104) from \textbf{$>26\text{\,GB}$ (OOM)} down to \textbf{$3.54\text{\,GB}$ with $0$ swaps} ($7.4\times$ reduction) in $7\text{\,min }35\text{\,s}$. We further diagnose a shifted ghost artifact caused by a $-359\text{\,px}$ drift across a mid-session dark/bias break exceeding the initial $160\text{\,px}$ search cap; expanding the coarse FFT search to $\pm 512\text{\,px}$ and $\pm 2.0^\circ$ (at zero extra FFT cost on the $1024\times 1024$ canvas) locks \textbf{$90/90$ frames} ($\text{NCC}=0.727\text{--}0.879$, $\max\text{entropy}=0.000$, Kish $N_{\text{eff}}=89.48/90$), eliminates the ghost completely, lowers sky MAD to \textbf{$2.00$} (matching theoretical $\sqrt{N}$ Poisson scaling), and lifts peak SNR to \textbf{$264.0$} (\textbf{$5.35\times$} over failed star registration) with $0.971$ corner-to-center sky flatness. Finally, we document a multi-target campaign across M104, M51, M42, and wide-field night sky, together with a photometric white-balance, SCNR, and Lupton \code{asinh} natural-color tone-mapping pipeline.
+    \end{abstract}
+    \vspace{0.8em}
+  \end{@twocolumnfalse}%
+]
+
+% ============================================================================
+\section{Introduction}
+% ============================================================================
+Conventional astrophotography stackers---including \code{DeepSkyStacker}, \code{Siril}, \code{PixInsight}, and our own baseline star-triangle pipeline (\code{--reg-mode stars})---rely on detecting isolated, high-SNR stars in every sub-exposure to construct geometric triangle hashes. While fast and sub-pixel accurate on star-rich fields (e.g., M42 or M51), this assumption breaks down on high-galactic-latitude targets such as the Sombrero Galaxy (M104, $b \approx +51^\circ$) captured with short unguided exposures. Indeed, legacy \code{DeepSkyStacker} metadata files accompanying our 2017 M104 dataset (\code{170603-nick}, $90\times 30\text{\,s}$, Canon EOS 700D, ISO 800) reported \code{NrStars = 0}, and our own star detector found only a single star in the sharpest reference frame (\code{IMG\_9605.CR2}), resulting in $0/19$ matched frames.
+
+In prior work (\code{paper/em\_vs\_\allowbreak registration\_paper.pdf}), we introduced a star-free, cryo-EM-style full-image registration solver (\code{--reg-mode em-image}) combined with per-pixel temporal Gaussian-mixture EM stacking (\code{--stack-mode em}). Applying this solver to a 20-frame subset of M104 immediately rescued the dataset ($20/20$ frames locked, $\text{NCC}=0.73\text{--}0.84$, SNR $49.3 \to 122.5$). However, scaling to the full $N=90$ frame archive exposed three real-world engineering challenges:
+\begin{enumerate}
+  \item \textbf{Sensor Generalization:} Supporting both Canon EOS 1100D ($4290\times 2856$) and EOS 700D ($5208\times 3476$) dynamically via \code{LibRaw}, plus optional darkless OB-pedestal calibration for sets lacking matched darks.
+  \item \textbf{Memory Scaling:} Holding $90$ demosaiced \code{float32} RGB frames ($19.55\text{\,GB}$) plus $90$ full-resolution luminance proxies ($6.52\text{\,GB}$) exceeded $26\text{\,GB}$ RAM and triggered OOM/swap thrashing inside an $8\text{\,GB}$-class container.
+  \item \textbf{Multi-Modal Ghosting Under Large Drift:} Mid-session dark/bias acquisition introduced a $>300\text{\,px}$ vertical drift jump; frames beyond the initial $160\text{\,px}$ coarse search radius formed a secondary self-consistent consensus, creating a sharp shifted ghost galaxy.
+\end{enumerate}
+
+% ============================================================================
+\section{Out-of-Core Streaming Architecture}
+% ============================================================================
+\subsection{Memory Footprint Bottleneck}
+For $N$ frames of active resolution $W\times H$ pixels, an in-RAM pipeline allocates:
+\begin{equation}
+  M_{\text{RAM}} \approx N W H \cdot \bigl(\underbrace{12\text{\,B}}_{\text{RGB f32}} + \underbrace{4\text{\,B}}_{\text{Lum f32}}\bigr) \approx 26.1\text{\,GB}.
+\end{equation}
+Even half-precision (\code{fp16}) RGB storage would still require $\sim 10\text{\,GB}$ before scratch buffers. Because modern NVMe storage delivers $2\text{--}3\text{\,GB/s}$ sequential throughput, an out-of-core streaming architecture eliminates the RAM bottleneck with zero numerical quantization loss.
+
+\subsection{\code{FrameCache} \& Strip-Streamed Pipeline}
+We implement an RAII-managed \code{FrameCache} (\code{cpp\_stacker/include/frame\_cache.hpp}) that automatically switches to NVMe disk backing (\code{--cache-dir auto}) whenever $12 N W H > 2.5\text{\,GB}$, while keeping the zero-overhead in-RAM path for smaller sessions:
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=navy,fill=slatebg,rounded corners=3pt,align=center,font=\scriptsize,text width=0.92\columnwidth,minimum height=0.62cm},
+  arr/.style={-{Stealth[length=2.2mm]},thick,navy}
+]
+  \node[box] (s1) {\textbf{1. Master Dark + Streaming Calibrate/Demosaic} ($\le 4$ threads)\\[-1pt]
+    Load 1 CR2 $\to$ Calibrate $\to$ MHC Demosaic $\to$ \code{rgb\_k.bin} (\textbf{$\sim 0.4$\,GB RSS})};
+  \node[box,below=0.22cm of s1] (s2) {\textbf{2. Streaming EM Registration} (Phase A $4\times$ FFT + Phase B Loop-Flipped)\\[-1pt]
+    Coarse $1024^2$ in RAM (360\,MB); Phase B streams 1 \code{lum\_k.bin} at a time (\textbf{$\sim 0.6$\,GB RSS})};
+  \node[box,below=0.22cm of s2] (s3) {\textbf{3. Streaming Synthetic Flat-Field} (\code{--flat-mode full-iter})\\[-1pt]
+    Stream \code{rgb\_k.bin} $\to$ \code{float32} $4\times 4$ grids (1.6\,GB); flat applied on-the-fly};
+  \node[box,below=0.22cm of s3] (s4) {\textbf{4. Strip-Streamed EM / Winsorized Integration} ($S=192$ rows)\\[-1pt]
+    \code{seekg}/\code{read} bounding source rows $[r_{\min}, r_{\max})$ + on-the-fly flat div (\textbf{$\le 3.5$\,GB RSS})};
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s3);
+  \draw[arr] (s3) -- (s4);
+\end{tikzpicture}
+\caption{Out-of-core NVMe streaming architecture (\code{FrameCache}), cutting peak RSS on $90\times 18.1\text{\,MP}$ frames from $>26\text{\,GB}$ to $3.54\text{\,GB}$ with exact \code{float32} arithmetic.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Loop-Flipped Phase~B EM Registration:} Rather than holding all $N$ full-resolution luminance maps in RAM during the M-step ($\text{row} \to \text{frame}$), we invert the loop to $\text{frame} \to \text{row}$, streaming one $72\text{\,MB}$ \code{lum\_k.bin} file at a time into the consensus accumulators $\mu_{\text{full}}$ and $\mu_{\text{cnt}}$, and freeing \code{lum\_*.bin} immediately after registration.
+  \item \textbf{On-the-Fly Strip Integration:} For each output strip $[r_0, r_1)$ of height $S=192$ rows, we project the four strip corners through each frame's inverse affine transform $\bm{T}_k^{-1}$, pad by $\pm 4\text{\,px}$ for the $6\times 6$ Lanczos-3 kernel, load only those $\sim 250$ source rows per frame via \code{seekg}/\code{read}, and apply the flat-field division $I_k(\bm{x})/V(\bm{x})$ in-place on the strip.
+\end{itemize}
+
+Tested on \code{custer\_m51\_300s}, forcing disk streaming produced $\max|\Delta| = \mathbf{0.0}$ (exact bit-for-bit identity) against in-RAM execution. On $N=90$ frames of M104, peak RSS fell to \textbf{$3.54\text{\,GB}$} with \textbf{$0$ swaps} and $455.2\text{\,s}$ total wall-clock time ($41.5\text{\,s}$ calibrate, $155.4\text{\,s}$ EM reg, $47.4\text{\,s}$ iterative flat, $208.6\text{\,s}$ EM integration).
+
+% ============================================================================
+\section{Diagnosing \& Fixing Multi-Modal EM Ghosting}
+% ============================================================================
+In our first 90-frame M104 run (with legacy defaults \code{max\_shift\_px = 160}, \code{angle\_search\_deg = 0.6}), the stacked preview revealed a sharp ghost image of M104 shifted vertically above the primary galaxy. Inspecting the per-frame EM telemetry (\code{nick\_m104\_90\_\allowbreak em\_flat\_reg.json}) exposed a clean bimodal split right at the mid-session calibration gap:
+\begin{itemize}
+  \item \textbf{Frames 0--59 (\code{IMG\_9594}--\code{9656}):} Steady unguided drift from $dy=+44\text{\,px}$ down to $dy=-164\text{\,px}$ ($\text{NCC}=0.68\text{--}0.75$).
+  \item \textbf{Mid-session break:} 20 Darks (\code{IMG\_9657}--\code{9676}) and 20 Bias (\code{IMG\_9677}--\code{9696}) were captured over $\sim 20\text{\,min}$.
+  \item \textbf{Frames 60--89 (\code{IMG\_9698}--\code{9727}):} True cumulative drift had reached $dy = -266$ to $-359\text{\,px}$ and $\Delta\theta = -2.3^\circ$ to $-2.6^\circ$. Clipped out of the $160\text{\,px}$ search window, these 30 frames locked onto \emph{each other} at a false local mode ($dy \in [+60, -35]\text{\,px}$, $\text{NCC}=0.35\text{--}0.40$), synthesizing a shifted ghost galaxy.
+\end{itemize}
+
+Because the coarse Phase~A $1024\times 1024$ FFT (at $4\times$ binning) already spans $\pm 1024$ sensor pixels, widening \code{--em-max-shift} to $512\text{\,px}$ incurs \textbf{zero additional FFT cost}, and widening \code{--em-angle-search} to $\pm 2.0^\circ$ ($\Delta\theta_{\text{step}}=0.15^\circ$) adds only $\sim 14\text{\,s}$. Fig.~\ref{fig:drift} shows the resulting collapse of the secondary mode: every single post-break frame snaps onto the true $-266\text{ to }-359\text{\,px}$ trajectory with $\text{NCC}=0.75\text{--}0.86$ and zero entropy.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.90\linewidth,
+  height=4.3cm,
+  xlabel={\scriptsize Frame Index $k$ (0 = \code{IMG\_9594}, 60 = \code{IMG\_9698} post-break, 89 = \code{IMG\_9727})},
+  ylabel={\scriptsize Estimated Shift $dy$ (px)},
+  xmin=0, xmax=89, ymin=-390, ymax=90,
+  grid=both, grid style={gray!20},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize,at={(0.03,0.05)},anchor=south west,fill=white,fill opacity=0.85}
+]
+  % Old clamped trajectory (ghost mode)
+  \addplot[crimson,thick,dashed,mark=x,mark size=1.4pt] coordinates {
+    (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(54,-145.4)(59,-164.2)
+    (60,60.4)(65,28.8)(70,24.7)(75,1.1)(80,-6.9)(85,-27.0)(89,-34.9)
+  };
+  \addlegendentry{Old (160 px cap, ghost)}
+  % Fixed trajectory
+  \addplot[tealaccent,thick,mark=*,mark size=1.3pt] coordinates {
+    (0,12.3)(9,5.2)(18,-23.6)(27,-43.5)(36,-72.5)(45,-92.4)(55,-152.7)(59,-164.3)
+    (60,-266.0)(64,-291.0)(70,-305.0)(75,-322.0)(80,-338.0)(85,-350.1)(89,-358.9)
+  };
+  \addlegendentry{Fixed (512 px, 2 deg, 90/90 lock)}
+  % Mid-session break line
+  \draw[amberaccent,thick,dotted] (axis cs:59.5,-390) -- (axis cs:59.5,90);
+  \node[amberaccent,font=\tiny,anchor=north east,rotate=90] at (axis cs:59,80) {Darks/Bias Break};
+\end{axis}
+\end{tikzpicture}
+\caption{Vertical drift trajectory $dy(k)$ across the 90-frame M104 session. Under the old $\pm 160\text{\,px}$ cap, post-break frames ($k\ge 60$) jumped to a false positive-$dy$ mode ($\text{NCC}\approx 0.39$), creating a shifted ghost. Widening the search recovers the true $-266\text{ to }-359\text{\,px}$ drift ($\text{NCC}=0.73\text{--}0.88$, $0$ entropy).}
+\label{fig:drift}
+\end{figure}
+
+% ============================================================================
+\section{Multi-Target Results \& Visual Plates}
+% ============================================================================
+Table~\ref{tab:results} summarizes all deep-sky stacks across the archive, evaluated on the interior linear luminance ROI ($L=0.25R+0.50G+0.25B$). Sky background noise is measured via the Gaussian-consistent Median Absolute Deviation,
+\begin{equation}
+  \hat{\sigma}_{\text{MAD}} = 1.4826 \cdot \operatorname{median}\bigl(|L_i - \operatorname{median}(L)|\bigr),
+\end{equation}
+which resists upward bias from stars and extended galaxy flux. On M104, increasing from $20$ to $90$ EM-aligned frames reduced $\hat{\sigma}_{\text{MAD}}$ from $4.14 \to 2.00$ ($2.07\times$ reduction), closely matching ideal $\sqrt{90/20} = 2.12\times$ Poisson scaling.
+
+\begin{table*}[t]
+\centering
+\caption{Quantitative summary across all deep-sky targets in \code{/home/julien/projects/astro\_photos} (interior linear ROI).}
+\label{tab:results}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llllcccccc@{}}
+\toprule
+\textbf{Target} & \textbf{Camera / Frames} & \textbf{Method} & \textbf{Locked} & \textbf{RMS / $N_{\text{eff}}$} & \textbf{Sky MAD} & \textbf{Peak SNR} & \textbf{Cor/Ctr} & \textbf{Time} \\
+\midrule
+M104 (20f) & EOS 700D, $20\times 30\text{\,s}$ + 20 darks & \code{stars} + \code{winsorized} & 1/20 (fail) & --- & 5.88 & 49.3 & 0.863 & 14.3\,s \\
+M104 (20f) & EOS 700D, $20\times 30\text{\,s}$ + 20 darks & \code{em-image} + \code{em} & 20/20 & $N_{\text{eff}}=19.8$ & 4.12 & 117.5 & 0.858 & 42.2\,s \\
+M104 (20f) & EOS 700D, $20\times 30\text{\,s}$ + 20 darks & \code{em-image} + \code{em} + \code{full-iter} & 20/20 & $N_{\text{eff}}=19.8$ & 4.14 & 122.5 & 0.969 & 56.8\,s \\
+M104 (90f v1) & EOS 700D, $90\times 30\text{\,s}$ (old $160\text{\,px}$ cap) & \code{em-image} + \code{em} + \code{full-iter} & 60+30 ghost & $N_{\text{eff}}=67.5$ & 2.87 & 211.1 & 0.944 & 435.1\,s \\
+\textbf{M104 (90f v2)} & \textbf{EOS 700D, $90\times 30\text{\,s}$ (45\,min)} & \textbf{\code{em-image} ($\pm 512\text{\,px}$) + \code{em} + \code{full-iter}} & \textbf{90/90} & $\bm{N_{\text{eff}}=89.5}$ & \textbf{2.00} & \textbf{264.0} & \textbf{0.971} & \textbf{455.2\,s} \\
+\midrule
+M51 (Custer) & EOS 1100D, $4\times 300\text{\,s}$ + 8 darks & \code{stars} + \code{winsorized} & 4/4 & $0.24\text{--}0.39\text{\,px}$ & 15.65 & 87.0 & 0.717 & 2.5\,s \\
+M51 (Custer) & EOS 1100D, $4\times 300\text{\,s}$ + 8 darks & \code{stars} + \code{em} & 4/4 & $0.24\text{--}0.39\text{\,px}$ & 15.63 & 86.1 & 0.716 & 3.6\,s \\
+M42 (Custer) & EOS 1100D, $11\times 29\text{\,s}+2\times 59\text{\,s}$ & \code{stars} + \code{winsorized} (OB only) & 13/13 & $0.37\text{--}0.78\text{\,px}$ & 8.35 & 1053.3 & 0.698 & 4.5\,s \\
+M42 (Hamptons) & EOS 1100D, $1\times 5\text{\,s}+4\times 15\text{\,s}$ & \code{stars} + \code{winsorized} (OB only) & 5/5 & $0.50\text{--}0.86\text{\,px}$ & 10.63 & 990.9 & 0.248 & 2.2\,s \\
+Wide-Field & EOS 1100D, $3\times 30\text{\,s}$ (Hamptons) & \code{stars} + \code{winsorized} (OB only) & 3/3 & $0.45\text{--}1.07\text{\,px}$ & 126.69 & 28.2 & 0.655 & 1.8\,s \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\begin{tabular}{@{}c@{\hspace{0.12cm}}c@{\hspace{0.12cm}}c@{\hspace{0.12cm}}c@{}}
+  \includegraphics[width=0.238\textwidth]{m104_20_stars_crop.png} &
+  \includegraphics[width=0.238\textwidth]{m104_90_ghost_crop.png} &
+  \includegraphics[width=0.238\textwidth]{m104_90_em_flat_crop.png} &
+  \includegraphics[width=0.238\textwidth]{m51_300s_crop.png} \\
+  \scriptsize (a) M104 Stars Failed (SNR 49.3) &
+  \scriptsize (b) M104 90f Ghosted ($\pm 160\text{\,px}$) &
+  \scriptsize (c) \textbf{M104 90f Fixed (SNR 264.0)} &
+  \scriptsize (d) M51 Whirlpool ($4\times 300\text{\,s}$)
+\end{tabular}
+\caption{Natural-color Lupton \code{asinh} stretched target crops: (a)~star-triangle failure on M104 ($1$ detected star), (b)~shifted ghost caused by the $160\text{\,px}$ cap on post-break frames, (c)~ghost-free 90-frame EM + synthetic flat recovery of M104's bulge and dust lane, and (d)~M51 + NGC 5195 from Custer Observatory.}
+\label{fig:plates}
+\end{figure*}
+
+% ============================================================================
+\section{Natural-Color Tone Mapping \& Compute Notes}
+% ============================================================================
+Raw DSLR RGGB sensors exhibit $\sim 2\times$ higher green sensitivity and lower green noise ($\hat{\sigma}_G < \hat{\sigma}_{R,B}$); naive per-channel MAD normalization therefore imparts a strong green cast. Our tone-mapping script (\code{scripts/stretch\_natural\_color.py}) corrects this in four steps:
+\begin{enumerate}
+  \item \textbf{Background Neutralization:} Subtract per-channel sky medians so empty sky sits at $(0,0,0)$.
+  \item \textbf{Photometric Highlight White Balance:} Compute the median $(R,G,B)$ of clean astronomical signal pixels ($>6\hat{\sigma}_{\text{MAD}}$, below saturation) and scale channels to neutral white (yielding typical gains $[1.21, 0.71, 1.31]$ on Canon 700D).
+  \item \textbf{Average-Neutral SCNR:} Damp excess green chromatic noise $G \leftarrow G - \lambda\max(G - \tfrac{1}{2}(R+B), 0)$ ($\lambda=0.70\text{--}0.75$).
+  \item \textbf{Luminance-Preserving Lupton \code{asinh} Stretch:} Apply $f(L) = \operatorname{asinh}(Q L/\sigma_L)/\operatorname{asinh}(Q L_{\text{white}}/\sigma_L)$ to Rec.~709 luminance $L$ and scale $(R,G,B)$ by the common ratio $f(L)/L$, preserving true galaxy and star chromaticity without highlight color clipping.
+\end{enumerate}
+
+\paragraph{CPU Streaming vs.\ GPU Acceleration.} While GPU acceleration could speed up Phase~B Gauss--Newton warps and pixel-wise EM integration, the primary barrier for $90+$ high-megapixel DSLR frames is \emph{host/device memory capacity}, not FLOPs: $19.55\text{\,GB}$ of demosaiced RGB frames exceeds most consumer GPU VRAM just as it exceeded container RAM. Out-of-core strip streaming is therefore a prerequisite even for a future GPU backend, and on a 16-thread CPU already completes a full 90-frame, 18.1\,MP EM + iterative flat-field stack in $7.5\text{\,min}$ within $3.54\text{\,GB}$ RAM.
+
+% ============================================================================
+\section{Conclusion}
+% ============================================================================
+Combining dynamic \code{LibRaw} sensor geometry, out-of-core NVMe strip streaming (\code{FrameCache}), and widened coarse FFT EM search bounds enables star-free EM registration and stacking to scale cleanly to full 90-frame, 18\,MP DSLR sessions within $3.54\text{\,GB}$ RAM. On the star-starved M104 dataset where both \code{DeepSkyStacker} and star-triangle hashing failed, the pipeline recovered all $90/90$ exposures with $99.4\%$ statistical efficiency ($N_{\text{eff}}=89.5$), $\sqrt{N}$-consistent noise reduction, and a $5.35\times$ SNR gain.
+
+\end{document}

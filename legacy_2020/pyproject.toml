@@ -2,7 +2,7 @@
 name = "astro_stacker"
 version = "0.1.0"
 description = "For the stacking of astronomy photos"
-authors = ["Julien Lhermitte <jrmlhermitte@gmail.com>"]
+authors = ["Julien Lhermitte <705366+jrmlhermitte@users.noreply.github.com>"]
 
 [tool.poetry.dependencies]
 python = "^3.8"

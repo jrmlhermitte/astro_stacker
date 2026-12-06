@@ -27,8 +27,6 @@ namespace {
 constexpr double PI = 3.14159265358979323846;
 constexpr double DEG_TO_RAD = PI / 180.0;
 constexpr double RAD_TO_DEG = 180.0 / PI;
-constexpr double CX_CENTER = (ACTIVE_W - 1) * 0.5;
-constexpr double CY_CENTER = (ACTIVE_H - 1) * 0.5;
 
 using cpx = std::complex<float>;
 
@@ -270,50 +268,57 @@ bool solve_linear_4x4(const double A_in[4][4], const double b_in[4], double x[4]
 } // namespace
 
 std::vector<FrameTransform> register_all_frames_em_image(
-    const std::vector<std::vector<float>>& rgb_frames,
+    FrameCache& cache,
     const std::vector<std::string>& filenames,
     const std::vector<int>& valid_rows_vec,
     int ref_index,
     const EmRegConfig& cfg,
     EmRegStats* stats_out
 ) {
-    const int n_frames = static_cast<int>(rgb_frames.size());
+    const int n_frames = cache.num_frames();
     if (n_frames == 0 || ref_index < 0 || ref_index >= n_frames) {
         throw std::runtime_error("Invalid frame count or ref_index in register_all_frames_em_image");
     }
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1. Build clean background-subtracted, hot-pixel-despiked luminance proxies for E-step
-    std::vector<std::vector<float>> lum_clean(n_frames);
-    std::vector<double> sky_sigma(n_frames, 25.0);
-    std::vector<double> grad_sharpness(n_frames, 1.0);
-
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int k = 0; k < n_frames; ++k) {
-        build_clean_luminance_proxy(
-            rgb_frames[k].data(),
-            valid_rows_vec[k],
-            lum_clean[k],
-            sky_sigma[k],
-            grad_sharpness[k]
-        );
-    }
-
-    // 2. Phase A: Coarse 4x-binned 2D-FFT Leave-One-Out Soft-EM over (dx, dy, dtheta)
+    // 1. Build clean background-subtracted, hot-pixel-despiked luminance proxies & 4x-binned coarse frames
+    //    Streaming one frame per thread to keep peak RAM bounded even for 90+ 18MP frames.
     constexpr int N_FFT = 1024;
     const int bin = std::max(2, cfg.coarse_bin);
     const double half_fft = N_FFT * 0.5;
     const int max_shift_c = std::min(N_FFT / 4, static_cast<int>(std::ceil(cfg.max_shift_px / bin)));
 
-    // Bin each clean luminance frame into centered N_FFT x N_FFT canvas with smooth ROI edge taper
+    std::vector<double> sky_sigma(n_frames, 25.0);
+    std::vector<double> grad_sharpness(n_frames, 1.0);
     std::vector<std::vector<float>> coarse_frames(n_frames, std::vector<float>(static_cast<size_t>(N_FFT) * N_FFT, 0.0f));
     std::vector<double> coarse_energy(n_frames, 1.0);
     std::vector<double> coarse_sigma(n_frames, 6.0);
 
-    #pragma omp parallel for schedule(dynamic, 1)
+    const int stream_threads = cache.is_disk_backed()
+        ? std::min(omp_get_max_threads(), 4)
+        : omp_get_max_threads();
+
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
     for (int k = 0; k < n_frames; ++k) {
-        const float* src = lum_clean[k].data();
+        std::vector<float> rgb_buf;
+        const float* rgb_ptr = cache.rgb_data_if_in_ram(k);
+        if (!rgb_ptr) {
+            cache.load_rgb(k, rgb_buf);
+            rgb_ptr = rgb_buf.data();
+        }
+        std::vector<float> lum_k;
+        build_clean_luminance_proxy(
+            rgb_ptr,
+            valid_rows_vec[k],
+            lum_k,
+            sky_sigma[k],
+            grad_sharpness[k]
+        );
+        rgb_buf.clear();
+        rgb_buf.shrink_to_fit();
+
+        const float* src = lum_k.data();
         float* dst = coarse_frames[k].data();
         const int h_use = std::min(ACTIVE_H - ROI_MARGIN, valid_rows_vec[k] - 16);
         const int r_min = ROI_MARGIN;
@@ -354,6 +359,8 @@ std::vector<FrameTransform> register_all_frames_em_image(
         }
         coarse_energy[k] = std::max(1e-6, eng);
         coarse_sigma[k] = std::max(0.5, sky_sigma[k] / static_cast<double>(bin));
+
+        cache.store_lum(k, lum_k);
     }
 
     // Build candidate rotation angles
@@ -618,32 +625,46 @@ std::vector<FrameTransform> register_all_frames_em_image(
     std::vector<float> mu_tmp(ACTIVE_PIXELS, 0.0f);
 
     for (int it = 0; it < cfg.fine_iters; ++it) {
-        // M-step: Build full-resolution consensus image mu_full from current transforms
+        // M-step: Build full-resolution consensus image mu_full by streaming one lum frame at a time
         std::fill(mu_full.begin(), mu_full.end(), 0.0f);
         std::fill(mu_cnt.begin(), mu_cnt.end(), 0.0f);
 
+        std::vector<float> lum_k;
+        for (int k = 0; k < n_frames; ++k) {
+            cache.load_lum(k, lum_k);
+            const double a = par_a[k];
+            const double b = par_b[k];
+            const double tx = par_tx[k];
+            const double ty = par_ty[k];
+            const double inv_f = 1.0 / std::max(0.25, est_flux[k]);
+            const int vrows_k = valid_rows_vec[k];
+            const float* lk_ptr = lum_k.data();
+
+            #pragma omp parallel for schedule(static)
+            for (int r = ROI_MARGIN; r < ACTIVE_H - ROI_MARGIN; ++r) {
+                const double ry = static_cast<double>(r) - CY_CENTER;
+                float* dst_m = mu_full.data() + static_cast<size_t>(r) * ACTIVE_W;
+                float* dst_c = mu_cnt.data() + static_cast<size_t>(r) * ACTIVE_W;
+                for (int c = ROI_MARGIN; c < ACTIVE_W - ROI_MARGIN; ++c) {
+                    const double rx = static_cast<double>(c) - CX_CENTER;
+                    const double fx = CX_CENTER + (a * rx - b * ry + tx);
+                    const double fy = CY_CENTER + (b * rx + a * ry + ty);
+                    if (fx < 2.0 || fx >= ACTIVE_W - 2.0 || fy < 2.0 || fy >= vrows_k - 2.0) continue;
+                    dst_m[c] += static_cast<float>(static_cast<double>(sample_bilinear(lk_ptr, ACTIVE_H, ACTIVE_W, fx, fy)) * inv_f);
+                    dst_c[c] += 1.0f;
+                }
+            }
+        }
+        lum_k.clear();
+        lum_k.shrink_to_fit();
+
         #pragma omp parallel for schedule(static)
         for (int r = ROI_MARGIN; r < ACTIVE_H - ROI_MARGIN; ++r) {
-            const double ry = static_cast<double>(r) - CY_CENTER;
-            float* dst_m = mu_full.data() + static_cast<size_t>(r) * ACTIVE_W;
-            float* dst_c = mu_cnt.data() + static_cast<size_t>(r) * ACTIVE_W;
+            const float* src_m = mu_full.data() + static_cast<size_t>(r) * ACTIVE_W;
+            const float* src_c = mu_cnt.data() + static_cast<size_t>(r) * ACTIVE_W;
             float* dst_avg = mu_mean.data() + static_cast<size_t>(r) * ACTIVE_W;
             for (int c = ROI_MARGIN; c < ACTIVE_W - ROI_MARGIN; ++c) {
-                const double rx = static_cast<double>(c) - CX_CENTER;
-                double acc = 0.0;
-                double cnt = 0.0;
-                for (int k = 0; k < n_frames; ++k) {
-                    const double fx = CX_CENTER + (par_a[k] * rx - par_b[k] * ry + par_tx[k]);
-                    const double fy = CY_CENTER + (par_b[k] * rx + par_a[k] * ry + par_ty[k]);
-                    if (fx < 2.0 || fx >= ACTIVE_W - 2.0 || fy < 2.0 || fy >= valid_rows_vec[k] - 2.0) continue;
-                    const double v = static_cast<double>(sample_bilinear(lum_clean[k].data(), ACTIVE_H, ACTIVE_W, fx, fy))
-                                   / std::max(0.25, est_flux[k]);
-                    acc += v;
-                    cnt += 1.0;
-                }
-                dst_m[c] = static_cast<float>(acc);
-                dst_c[c] = static_cast<float>(cnt);
-                dst_avg[c] = (cnt > 0.0) ? static_cast<float>(acc / cnt) : 0.0f;
+                dst_avg[c] = (src_c[c] > 0.0f) ? (src_m[c] / src_c[c]) : 0.0f;
             }
         }
 
@@ -678,8 +699,11 @@ std::vector<FrameTransform> register_all_frames_em_image(
         std::vector<double> d_tx(n_frames, 0.0);
         std::vector<double> d_ty(n_frames, 0.0);
 
-        #pragma omp parallel for schedule(dynamic, 1)
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
         for (int k = 0; k < n_frames; ++k) {
+            std::vector<float> lk;
+            cache.load_lum(k, lk);
+            const float* lk_ptr = lk.data();
             const double a = par_a[k];
             const double b = par_b[k];
             const double tx = par_tx[k];
@@ -710,7 +734,7 @@ std::vector<FrameTransform> register_all_frames_em_image(
                     const double fy = CY_CENTER + (b * rx + a * ry + ty);
                     if (fx < 2.0 || fx >= ACTIVE_W - 2.0 || fy < 2.0 || fy >= valid_rows_vec[k] - 2.0) continue;
 
-                    const double ik_raw = static_cast<double>(sample_bilinear(lum_clean[k].data(), ACTIVE_H, ACTIVE_W, fx, fy));
+                    const double ik_raw = static_cast<double>(sample_bilinear(lk_ptr, ACTIVE_H, ACTIVE_W, fx, fy));
                     const double ik = ik_raw * inv_f;
 
                     // Leave-one-out consensus value and smoothed consensus gradient
@@ -866,6 +890,7 @@ std::vector<FrameTransform> register_all_frames_em_image(
         *stats_out = std::move(st);
     }
 
+    cache.clear_lum();
     return transforms;
 }
 

@@ -1,0 +1,3 @@
+Test-Command: astro_stacker --version && astro-stacker --version && astro_stacker --help >/dev/null
+Depends: @
+Restrictions: superficial

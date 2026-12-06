@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <omp.h>
 #include <stdexcept>
 #include <vector>
 
@@ -12,9 +13,16 @@ namespace astro {
 namespace {
 
 constexpr int BLK = 4;
-constexpr int GH = (ACTIVE_H + BLK - 1) / BLK; // 714
-constexpr int GW = (ACTIVE_W + BLK - 1) / BLK; // 1073
-constexpr size_t GPIX = static_cast<size_t>(GH) * GW;
+constexpr int MAX_FLAT_FRAMES = 256;
+int GH = (ACTIVE_H + BLK - 1) / BLK;
+int GW = (ACTIVE_W + BLK - 1) / BLK;
+size_t GPIX = static_cast<size_t>(GH) * GW;
+
+void sync_flat_grid_dims() {
+    GH = (ACTIVE_H + BLK - 1) / BLK;
+    GW = (ACTIVE_W + BLK - 1) / BLK;
+    GPIX = static_cast<size_t>(GH) * static_cast<size_t>(GW);
+}
 
 inline double median_small_d(double* a, int n) {
     if (n <= 0) return 1.0;
@@ -121,20 +129,47 @@ inline double sample_grid_bilinear(const std::vector<double>& g, double gx, doub
            fy * ((1.0 - fx) * v01 + fx * v11);
 }
 
+// Bilinear sampling on (GH x GW) float grid at fractional grid coords (gx, gy)
+double sample_grid_bilinear(const std::vector<float>& g, double gx, double gy) {
+    const double cx = std::clamp(gx, 0.0, static_cast<double>(GW - 1));
+    const double cy = std::clamp(gy, 0.0, static_cast<double>(GH - 1));
+    const int x0 = static_cast<int>(std::floor(cx));
+    const int y0 = static_cast<int>(std::floor(cy));
+    const int x1 = std::min(x0 + 1, GW - 1);
+    const int y1 = std::min(y0 + 1, GH - 1);
+    const double fx = cx - x0;
+    const double fy = cy - y0;
+    const double v00 = g[static_cast<size_t>(y0) * GW + x0];
+    const double v10 = g[static_cast<size_t>(y0) * GW + x1];
+    const double v01 = g[static_cast<size_t>(y1) * GW + x0];
+    const double v11 = g[static_cast<size_t>(y1) * GW + x1];
+    return (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) +
+           fy * ((1.0 - fx) * v01 + fx * v11);
+}
+
 // Compute per-frame, per-channel sky medians and 4x4 normalized grids (4 channels: R, G, B, L)
 void build_frame_grids(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     const std::vector<FrameTransform>& transforms,
-    std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     std::vector<int>& valid_grid_rows
 ) {
-    const int n_frames = static_cast<int>(rgb_frames.size());
+    const int n_frames = cache.num_frames();
     frame_grids.resize(n_frames);
     valid_grid_rows.resize(n_frames, GH);
 
-    #pragma omp parallel for schedule(dynamic, 1)
+    const int stream_threads = cache.is_disk_backed()
+        ? std::min(omp_get_max_threads(), 4)
+        : omp_get_max_threads();
+
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(stream_threads)
     for (int f = 0; f < n_frames; ++f) {
-        const float* src = rgb_frames[f].data();
+        std::vector<float> rgb_buf;
+        const float* src = cache.rgb_data_if_in_ram(f);
+        if (!src) {
+            cache.load_rgb(f, rgb_buf);
+            src = rgb_buf.data();
+        }
         const int vrows = std::clamp(transforms[f].valid_rows, 0, ACTIVE_H);
         valid_grid_rows[f] = vrows / BLK;
 
@@ -159,7 +194,7 @@ void build_frame_grids(
         }
 
         for (int ch = 0; ch < 4; ++ch) {
-            frame_grids[f][ch].assign(GPIX, 1.0);
+            frame_grids[f][ch].assign(GPIX, 1.0f);
         }
 
         double blk_buf[4][BLK * BLK];
@@ -184,7 +219,7 @@ void build_frame_grids(
                 const size_t gidx = static_cast<size_t>(gr) * GW + gc;
                 for (int ch = 0; ch < 4; ++ch) {
                     // 40th percentile suppresses compact star cores inside 4x4 cell
-                    frame_grids[f][ch][gidx] = percentile_small_d(blk_buf[ch], cnt, 0.40) / med_ch[ch];
+                    frame_grids[f][ch][gidx] = static_cast<float>(percentile_small_d(blk_buf[ch], cnt, 0.40) / med_ch[ch]);
                 }
             }
         }
@@ -193,7 +228,7 @@ void build_frame_grids(
 
 // Compute sensor-space temporal lower-clipped mean across all frames for a single channel
 std::vector<double> compute_sensor_space_median(
-    const std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    const std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     const std::vector<int>& valid_grid_rows,
     int ch
 ) {
@@ -202,12 +237,12 @@ std::vector<double> compute_sensor_space_median(
 
     #pragma omp parallel for schedule(static)
     for (int gr = 0; gr < GH; ++gr) {
-        double vals[64];
-        double devs[64];
+        double vals[MAX_FLAT_FRAMES];
+        double devs[MAX_FLAT_FRAMES];
         const size_t roff = static_cast<size_t>(gr) * GW;
         for (int gc = 0; gc < GW; ++gc) {
             int cnt = 0;
-            for (int f = 0; f < n_frames && cnt < 64; ++f) {
+            for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                 if (gr < valid_grid_rows[f]) {
                     vals[cnt++] = frame_grids[f][ch][roff + gc];
                 }
@@ -216,7 +251,7 @@ std::vector<double> compute_sensor_space_median(
                 out[roff + gc] = 1.0;
                 continue;
             }
-            double tmp[64];
+            double tmp[MAX_FLAT_FRAMES];
             for (int i = 0; i < cnt; ++i) tmp[i] = vals[i];
             const double med = median_small_d(tmp, cnt);
             for (int i = 0; i < cnt; ++i) devs[i] = std::abs(vals[i] - med);
@@ -301,7 +336,7 @@ std::vector<double> extract_mote_field_from_grid(
 // Iterative alternating sky-model division to isolate true sensor-locked dust motes
 // while identically cancelling stars, M57, and M31's core & dust lanes.
 std::vector<double> refine_motes_iterative_sky(
-    const std::vector<std::array<std::vector<double>, 4>>& frame_grids,
+    const std::vector<std::array<std::vector<float>, 4>>& frame_grids,
     const std::vector<int>& valid_grid_rows,
     const std::vector<FrameTransform>& transforms,
     const std::vector<double>& v_init,
@@ -342,11 +377,11 @@ std::vector<double> refine_motes_iterative_sky(
         for (int gr = 0; gr < GH; ++gr) {
             const double ry = (gr + 0.5) * BLK - cy_full;
             const size_t roff = static_cast<size_t>(gr) * GW;
-            double vals[64];
+            double vals[MAX_FLAT_FRAMES];
             for (int gc = 0; gc < GW; ++gc) {
                 const double rx = (gc + 0.5) * BLK - cx_full;
                 int cnt = 0;
-                for (int f = 0; f < n_frames && cnt < 64; ++f) {
+                for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                     if (!inv_tr[f].valid) continue;
                     const auto& t = transforms[f];
                     const double fx = cx_full + (t.m00 * rx + t.m01 * ry + t.tx);
@@ -368,12 +403,12 @@ std::vector<double> refine_motes_iterative_sky(
         for (int gr = 0; gr < GH; ++gr) {
             const double fy = (gr + 0.5) * BLK - cy_full;
             const size_t roff = static_cast<size_t>(gr) * GW;
-            double rats[64];
+            double rats[MAX_FLAT_FRAMES];
             for (int gc = 0; gc < GW; ++gc) {
                 const double fx = (gc + 0.5) * BLK - cx_full;
                 const double cur_v = std::max(0.2, v_motes[roff + gc]);
                 int cnt = 0;
-                for (int f = 0; f < n_frames && cnt < 64; ++f) {
+                for (int f = 0; f < n_frames && cnt < MAX_FLAT_FRAMES; ++f) {
                     if (!inv_tr[f].valid || gr >= valid_grid_rows[f]) continue;
                     const auto& it = inv_tr[f];
                     const double dfx = fx - it.tx;
@@ -579,11 +614,12 @@ FlatChromaMode parse_flat_chroma_mode(const std::string& s) {
 }
 
 std::vector<float> estimate_synthetic_flat(
-    const std::vector<std::vector<float>>& rgb_frames,
+    const FrameCache& cache,
     const std::vector<FrameTransform>& transforms,
     const FlatFieldConfig& cfg,
     FlatFieldStats& stats_out
 ) {
+    sync_flat_grid_dims();
     stats_out = FlatFieldStats{};
     if (cfg.mode == FlatMode::None) {
         return std::vector<float>(ACTIVE_PIXELS * 3, 1.0f);
@@ -592,9 +628,9 @@ std::vector<float> estimate_synthetic_flat(
     const bool use_iter = (cfg.mode == FlatMode::MotesIter || cfg.mode == FlatMode::FullIter);
     const bool use_vig = (cfg.mode == FlatMode::FullSelf || cfg.mode == FlatMode::FullIter);
 
-    std::vector<std::array<std::vector<double>, 4>> frame_grids;
+    std::vector<std::array<std::vector<float>, 4>> frame_grids;
     std::vector<int> valid_grid_rows;
-    build_frame_grids(rgb_frames, transforms, frame_grids, valid_grid_rows);
+    build_frame_grids(cache, transforms, frame_grids, valid_grid_rows);
 
     // Pass 1: Fit initial smooth radial vignetting V_vig0 on each channel so dust-mote
     // band-pass extraction has zero concave-downward vignetting curvature or border bias.
@@ -614,7 +650,7 @@ std::vector<float> estimate_synthetic_flat(
         std::vector<double> vm_l = extract_mote_field_from_grid(sens_l_detrend, cfg);
         if (use_iter) {
             // Detrend per-frame luminance grids by vig_l0 for exact moving-sky cancellation
-            std::vector<std::array<std::vector<double>, 4>> fg_det = frame_grids;
+            std::vector<std::array<std::vector<float>, 4>> fg_det = frame_grids;
             for (auto& fg : fg_det) {
                 for (size_t i = 0; i < GPIX; ++i) {
                     fg[3][i] /= std::max(0.25, vig_l0[i]);
@@ -637,7 +673,7 @@ std::vector<float> estimate_synthetic_flat(
 
             v_motes_ch[ch] = extract_mote_field_from_grid(sens_c_detrend, cfg);
             if (use_iter) {
-                std::vector<std::array<std::vector<double>, 4>> fg_det = frame_grids;
+                std::vector<std::array<std::vector<float>, 4>> fg_det = frame_grids;
                 for (auto& fg : fg_det) {
                     for (size_t i = 0; i < GPIX; ++i) {
                         fg[ch][i] /= std::max(0.25, vig_c0[i]);

@@ -1,0 +1,87 @@
+name: Debian Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build & Verify .deb (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            debhelper \
+            devscripts \
+            dpkg-dev \
+            libraw-dev \
+            lintian \
+            man-db \
+            pkg-config
+
+      - name: Build binary Debian package (dpkg-buildpackage)
+        run: |
+          dpkg-buildpackage -us -uc -b
+          ls -lh ../astro-stacker_*
+
+      - name: Inspect .deb metadata and file list
+        run: |
+          dpkg-deb --info ../astro-stacker_*_*.deb
+          dpkg-deb --contents ../astro-stacker_*_*.deb
+
+      - name: Run lintian
+        run: |
+          lintian --display-info --fail-on error ../astro-stacker_*.changes
+
+      - name: Install and smoke-test .deb package
+        run: |
+          sudo apt-get install -y ../astro-stacker_*_*.deb
+          test "$(command -v astro_stacker)" = "/usr/bin/astro_stacker"
+          test "$(command -v astro-stacker)" = "/usr/bin/astro-stacker"
+          astro_stacker --version
+          astro-stacker --version
+          astro_stacker --help >/dev/null
+          man -w astro_stacker
+          man -w astro-stacker
+          sudo apt-get remove -y astro-stacker
+
+      - name: Verify CMake + CTest + CPack DEB build
+        run: |
+          cmake -B build-cpack \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASTRO_NATIVE_ARCH=OFF
+          cmake --build build-cpack -j"$(nproc)"
+          ctest --test-dir build-cpack --output-on-failure
+          cpack --config build-cpack/CPackConfig.cmake -B build-cpack/pkg -G DEB
+          dpkg-deb --info build-cpack/pkg/astro-stacker_*.deb
+          dpkg-deb --contents build-cpack/pkg/astro-stacker_*.deb
+
+      - name: Collect Debian package artifacts
+        run: |
+          mkdir -p dist-deb
+          cp ../astro-stacker_*_*.deb dist-deb/
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astro-stacker-deb-${{ matrix.os }}
+          path: dist-deb/*.deb
+          if-no-files-found: error

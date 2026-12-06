@@ -1,0 +1,182 @@
+.TH ASTRO_STACKER 1 "December 2026" "astro_stacker 1.0.2" "User Commands"
+.SH NAME
+astro_stacker, astro\-stacker \- C++20/OpenMP deep\-sky astrophotography stacking engine
+.SH SYNOPSIS
+.B astro_stacker
+.B \-\-lights
+.I dir
+.RB [ \-\-darks
+.IR dir ]
+.IR OUTPUTS ...
+.RI [ OPTIONS ...]
+.SH DESCRIPTION
+.B astro_stacker
+is a pure\-CPU C++20/OpenMP deep\-sky astrophotography stacking engine for raw
+DSLR exposures.
+It performs strict RAW bitstream validation with partial\-row salvage via
+LibRaw, optical\-black and thermal\-aware dark calibration, Malvar\(enHe\(enCutler
+linear RGGB demosaicing, chiral\-triangle geometric hashing or star\-free
+Expectation Maximization (EM) registration, optional blind synthetic
+sensor\-space flat\-fielding, and Lanczos\-3 temporal integration with
+Winsorized Sigma Clipping or temporal EM stacking.
+.PP
+Upon completion,
+.B astro_stacker
+prints a structured JSON telemetry summary (frame counts, selected reference,
+flat\-field statistics, and per\-stage timings) to standard output.
+.SH OPTIONS
+.SS Inputs
+.TP
+.BI \-\-lights " dir"
+Directory containing raw light
+.I .CR2
+exposures (required).
+.TP
+.BI \-\-darks " dir"
+Directory containing raw dark
+.I .CR2
+exposures (optional; if omitted, optical\-black pedestal subtraction only is
+performed).
+.SS Outputs
+At least one output option must be specified.
+.TP
+.BI \-\-out\-tif " file.tif"
+Write a 32\-bit IEEE\-754 linear RGB TIFF stack.
+.TP
+.BI \-\-out\-preview\-tif " file.tif"
+Write a 16\-bit auto\-stretched RGB preview TIFF for quick inspection.
+.TP
+.BI \-\-out\-fits " file.fits"
+Write a 32\-bit IEEE\-754 linear RGB FITS cube
+.RB ( NAXIS1 =\fIW\fR,
+.BR NAXIS2 =\fIH\fR,
+.BR NAXIS3 =3).
+.TP
+.BI \-\-out\-npy " file.npy"
+Write a 32\-bit float RGB NumPy array of shape
+.RI ( H ", " W ", 3)."
+.TP
+.BI \-\-out\-transforms " file.json"
+Write per\-frame registration transforms, inlier counts, and weights as JSON.
+.SS Registration, Stacking, and Flat\-Fielding
+.TP
+.BI \-\-ref\-frame " filename"
+Pin a specific light frame filename as the coordinate reference grid
+(default: automatically select the sharpest frame).
+.TP
+.BI \-\-reg\-mode " mode"
+Registration mode:
+.B stars
+(default) or
+.B em\-image
+(star\-free full\-image Expectation Maximization alignment).
+.TP
+.BI \-\-em\-reg\-log " file.json"
+Write detailed EM registration diagnostics and timing statistics to JSON.
+.TP
+.BI \-\-em\-max\-shift " px"
+Maximum EM coarse translation search radius in pixels (default: 512).
+.TP
+.BI \-\-em\-angle\-search " deg"
+Maximum EM coarse rotation search range in \(+-degrees (default: 1.5).
+.TP
+.BI \-\-sim\-add\-noise " ADU"
+Inject deterministic Gaussian noise for low\-SNR registration and stacking
+benchmarks (default: 0).
+.TP
+.BI \-\-stack\-mode " mode"
+Temporal stacking mode:
+.B winsorized
+(default) or
+.BR em .
+.TP
+.BI \-\-em\-log " file.json"
+Write detailed EM stacking hyperparameters and statistics to JSON.
+.TP
+.BI \-\-flat\-mode " mode"
+Synthetic sensor\-space flat\-field estimation mode:
+.B none
+(default),
+.BR motes\-self ,
+.BR motes\-iter ,
+.BR full\-self ,
+or
+.BR full\-iter .
+.TP
+.BI \-\-flat\-chroma " mode"
+Flat\-field chromaticity coupling:
+.B coupled
+(default) or
+.BR per\-channel .
+.TP
+.BI \-\-flat\-iters " N"
+Number of iterations for iterative flat modes
+.RB ( motes\-iter ", " full\-iter ;
+default: 3).
+.TP
+.BI \-\-save\-flat " file.npy"
+Save the estimated synthetic flat field to a
+.I .npy
+file for reuse across targets from the same optical train.
+.TP
+.BI \-\-load\-flat " file.npy"
+Load and apply a previously saved flat field
+.I .npy
+file.
+.TP
+.BI \-\-cache\-dir " dir|auto|none"
+Disk cache directory for low\-RAM streaming of calibrated frames
+(default:
+.BR auto ).
+.SS General
+.TP
+.BR \-h ", " \-\-help
+Display usage information and exit.
+.TP
+.BR \-v ", " \-\-version
+Display version information and exit.
+.SH EXAMPLES
+Stack light and dark exposures and write both linear and preview TIFF outputs:
+.PP
+.RS
+.nf
+astro_stacker \-\-lights ./lights \-\-darks ./darks \\
+    \-\-out\-tif stack_linear32.tif \-\-out\-preview\-tif stack_preview16.tif
+.fi
+.RE
+.PP
+Enable iterative synthetic flat\-fielding and save the flat for later reuse:
+.PP
+.RS
+.nf
+astro_stacker \-\-lights ./lights \-\-darks ./darks \\
+    \-\-flat\-mode full\-iter \-\-save\-flat session_flat.npy \\
+    \-\-out\-fits stack.fits \-\-out\-preview\-tif preview.tif
+.fi
+.RE
+.PP
+Run star\-free EM registration and temporal EM stacking:
+.PP
+.RS
+.nf
+astro_stacker \-\-lights ./lights \-\-darks ./darks \\
+    \-\-reg\-mode em\-image \-\-stack\-mode em \\
+    \-\-out\-tif stack_em.tif \-\-out\-preview\-tif preview_em.tif
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+Successful completion.
+.TP
+.B 1
+Invalid arguments, I/O failure, or processing error.
+.SH AUTHOR
+Julien Lhermitte
+.SH COPYRIGHT
+Copyright \(co 2020\(en2026 Julien Lhermitte.
+Licensed under the GNU General Public License, version 3 (GPL\-3.0).
+.SH SEE ALSO
+Project homepage and documentation:
+.UR https://github.com/jrmlhermitte/astro_stacker
+.UE
